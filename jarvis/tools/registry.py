@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from threading import Event
+from typing import Any, Callable
+
+from jarvis.config import Settings
+from jarvis.privacy import MissionPrivacy, PrivacyError
+from jarvis.storage import StateStore
+
+
+class ToolError(RuntimeError):
+    pass
+
+
+@dataclass
+class ToolContext:
+    settings: Settings
+    store: StateStore
+    privacy: MissionPrivacy
+    mission_id: str
+    actor: str | None = None
+    call_id: str | None = None
+    last_event_id: int | None = None
+    cancellation_event: Event | None = None
+    workspace_files: dict[str, str] | None = None
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    sensitivity: str
+    execute: Callable[[dict[str, Any], ToolContext], Any]
+    approval_required: bool = False
+
+    def provider_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            },
+        }
+
+
+class ToolRegistry:
+    def __init__(self) -> None:
+        self._tools: dict[str, Tool] = {}
+
+    def add(self, tool: Tool) -> None:
+        if tool.name in self._tools:
+            raise ValueError(f"Duplicate tool name: {tool.name}")
+        self._tools[tool.name] = tool
+
+    def schemas(self, privacy: MissionPrivacy) -> list[dict[str, Any]]:
+        return [
+            tool.provider_schema()
+            for tool in self._tools.values()
+            if privacy.permits_tool(tool.sensitivity)
+        ]
+
+    def execute(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: ToolContext,
+        approve: Callable[[Tool, dict[str, Any]], bool],
+    ) -> Any:
+        context.last_event_id = None
+        tool = self._tools.get(name)
+        if tool is None:
+            raise ToolError(f"Unknown tool: {name}")
+        if not context.privacy.permits_tool(tool.sensitivity):
+            raise PrivacyError(f"Tool {name} is blocked by this mission's data-sharing policy.")
+        _validate_arguments(tool.parameters, arguments)
+        details = {"tool": name}
+        if context.actor:
+            details["actor"] = context.actor
+        if context.call_id:
+            details["call_id"] = context.call_id
+        if tool.approval_required and not approve(tool, arguments):
+            context.store.add_event(context.mission_id, "tool_denied", details)
+            return {"status": "denied", "message": "The user declined this action."}
+        try:
+            result = tool.execute(arguments, context)
+        except Exception as exc:
+            context.store.add_event(
+                context.mission_id,
+                "tool_error",
+                {**details, "error": str(exc)[:500]},
+            )
+            raise
+        context.last_event_id = context.store.add_event(
+            context.mission_id,
+            "tool_completed",
+            {**details, "result_type": type(result).__name__},
+        )
+        return result
+
+    def get(self, name: str) -> Tool | None:
+        return self._tools.get(name)
+
+    def names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._tools))
+
+
+def tool_message(result: Any) -> str:
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
+
+def _validate_arguments(schema: dict[str, Any], value: dict[str, Any]) -> None:
+    if not isinstance(value, dict):
+        raise ToolError("Tool arguments must be a JSON object.")
+    if schema.get("type") != "object":
+        raise ToolError("Only object tool schemas are supported.")
+    _validate_value("arguments", schema, value)
+
+
+def _validate_value(label: str, schema: dict[str, Any], value: Any) -> None:
+    expected = schema.get("type")
+    validators = {
+        "string": lambda x: isinstance(x, str),
+        "integer": lambda x: isinstance(x, int) and not isinstance(x, bool),
+        "number": lambda x: isinstance(x, (int, float)) and not isinstance(x, bool),
+        "boolean": lambda x: isinstance(x, bool),
+        "array": lambda x: isinstance(x, list),
+        "object": lambda x: isinstance(x, dict),
+    }
+    if expected in validators and not validators[expected](value):
+        raise ToolError(f"Argument {label!r} must be {expected}.")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ToolError(f"Argument {label!r} must be one of {schema['enum']}.")
+    if isinstance(value, str):
+        if len(value) > int(schema.get("maxLength", 100_000)):
+            raise ToolError(f"Argument {label!r} is too long.")
+        if len(value) < int(schema.get("minLength", 0)):
+            raise ToolError(f"Argument {label!r} is too short.")
+        pattern = schema.get("pattern")
+        if isinstance(pattern, str) and re.search(pattern, value) is None:
+            raise ToolError(f"Argument {label!r} does not match the required format.")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            raise ToolError(f"Argument {label!r} is below its minimum.")
+        if "maximum" in schema and value > schema["maximum"]:
+            raise ToolError(f"Argument {label!r} is above its maximum.")
+    if isinstance(value, list):
+        if len(value) > int(schema.get("maxItems", 1000)):
+            raise ToolError(f"Argument {label!r} has too many items.")
+        if len(value) < int(schema.get("minItems", 0)):
+            raise ToolError(f"Argument {label!r} has too few items.")
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for index, item in enumerate(value):
+                _validate_value(f"{label}[{index}]", item_schema, item)
+    if isinstance(value, dict):
+        properties = schema.get("properties", {})
+        required = schema.get("required", [])
+        missing = [key for key in required if key not in value]
+        if missing:
+            raise ToolError(f"Missing required argument(s) in {label}: {', '.join(missing)}")
+        if schema.get("additionalProperties") is False:
+            extra = [key for key in value if key not in properties]
+            if extra:
+                raise ToolError(f"Unexpected argument(s) in {label}: {', '.join(extra)}")
+        for key, item in value.items():
+            spec = properties.get(key)
+            if isinstance(spec, dict):
+                _validate_value(f"{label}.{key}", spec, item)

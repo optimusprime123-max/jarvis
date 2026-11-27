@@ -1,0 +1,418 @@
+from __future__ import annotations
+
+import re
+import time
+from typing import Any
+
+from jarvis.tools.registry import Tool, ToolContext, ToolRegistry
+from jarvis.tools.screenshots import capture_window_image
+from jarvis.tools.uia_controls import find_named_control, set_form_control_value, set_named_edit_value
+
+
+def install_desktop_tools(registry: ToolRegistry) -> None:
+    registry.add(Tool(
+        name="desktop.list_windows",
+        description="List visible windows on the current Windows desktop. Window titles and UI details are private local state.",
+        parameters={"type": "object", "properties": {}, "additionalProperties": False},
+        sensitivity="desktop_state",
+        execute=_list_windows,
+    ))
+    registry.add(Tool(
+        name="desktop.inspect_window",
+        description="Inspect visible UI Automation controls in a window selected by its title substring.",
+        parameters={"type": "object", "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 300}, "limit": {"type": "integer"}}, "required": ["title"], "additionalProperties": False},
+        sensitivity="desktop_state",
+        execute=_inspect_window,
+    ))
+    registry.add(Tool(
+        name="desktop.capture_window",
+        description="Capture a bounded screenshot of one visible desktop window so a vision-capable model can inspect its visual state. The screenshot may contain private data and follows the desktop-sharing privacy gate.",
+        parameters={
+            "type": "object",
+            "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 300}},
+            "required": ["title"],
+            "additionalProperties": False,
+        },
+        sensitivity="desktop_state",
+        execute=_capture_window,
+    ))
+    registry.add(Tool(
+        name="desktop.observe_window",
+        description=(
+            "Get one visible window's UI Automation controls and, only when requested, a bounded screenshot. "
+            "Read-only desktop state follows the mission's desktop-sharing privacy gate."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "minLength": 1, "maxLength": 300},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 150},
+                "include_screenshot": {"type": "boolean"},
+            },
+            "required": ["title"],
+            "additionalProperties": False,
+        },
+        sensitivity="desktop_state",
+        execute=_observe_window,
+    ))
+    registry.add(Tool(
+        name="desktop.click_control",
+        description="Click one uniquely named enabled UI Automation control in a window. This changes the computer and always asks the user first.",
+        parameters={"type": "object", "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 300}, "control": {"type": "string", "minLength": 1, "maxLength": 300}}, "required": ["title", "control"], "additionalProperties": False},
+        sensitivity="desktop_action",
+        execute=_click_control,
+        approval_required=True,
+    ))
+    registry.add(Tool(
+        name="desktop.click_at",
+        description="Click a pixel coordinate relative to a uniquely selected window. This changes the computer and always asks the user first.",
+        parameters={"type": "object", "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 300}, "x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["title", "x", "y"], "additionalProperties": False},
+        sensitivity="desktop_action",
+        execute=_click_at,
+        approval_required=True,
+    ))
+    registry.add(Tool(
+        name="desktop.set_text_field",
+        description=(
+            "Set and verify one exact visible UIA text field by accessible name or automation ID in any app. "
+            "Password fields are blocked; this does not submit forms. Always asks for approval."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "minLength": 1, "maxLength": 300},
+                "field": {"type": "string", "minLength": 1, "maxLength": 300},
+                "value": {"type": "string", "maxLength": 4000},
+            },
+            "required": ["title", "field", "value"],
+            "additionalProperties": False,
+        },
+        sensitivity="desktop_action",
+        execute=_set_text_field,
+        approval_required=True,
+    ))
+    registry.add(Tool(
+        name="desktop.set_form_control",
+        description=(
+            "Set one exact visible UIA checkbox or dropdown, then verify its state. For checkbox, value is checked or unchecked; "
+            "for dropdown, value is an exact option. Always asks for approval."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "minLength": 1, "maxLength": 300},
+                "field": {"type": "string", "minLength": 1, "maxLength": 300},
+                "control_type": {"type": "string", "enum": ["checkbox", "dropdown"]},
+                "value": {"type": "string", "minLength": 1, "maxLength": 300},
+            },
+            "required": ["title", "field", "control_type", "value"],
+            "additionalProperties": False,
+        },
+        sensitivity="desktop_action",
+        execute=_set_form_control,
+        approval_required=True,
+    ))
+    registry.add(Tool(
+        name="desktop.type_text",
+        description="Type literal keystrokes into a focused control. Use desktop.set_text_field when UI Automation exposes the exact field. Always asks for approval.",
+        parameters={"type": "object", "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 300}, "text": {"type": "string", "maxLength": 20000}}, "required": ["title", "text"], "additionalProperties": False},
+        sensitivity="desktop_action",
+        execute=_type_text,
+        approval_required=True,
+    ))
+    registry.add(Tool(
+        name="desktop.press_keys",
+        description="Press a simple key or modifier combination in a selected window, such as CTRL+L or ENTER. Always asks the user first.",
+        parameters={"type": "object", "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 300}, "keys": {"type": "string", "minLength": 1, "maxLength": 40}}, "required": ["title", "keys"], "additionalProperties": False},
+        sensitivity="desktop_action",
+        execute=_press_keys,
+        approval_required=True,
+    ))
+    registry.add(Tool(
+        name="desktop.scroll",
+        description="Scroll a visible window at a point, or at its center by default. Scroll direction and amount are bounded; always asks the user first.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "minLength": 1, "maxLength": 300},
+                "direction": {"type": "string", "enum": ["up", "down"]},
+                "amount": {"type": "integer", "minimum": 1, "maximum": 10},
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+            },
+            "required": ["title", "direction"],
+            "additionalProperties": False,
+        },
+        sensitivity="desktop_action",
+        execute=_scroll,
+        approval_required=True,
+    ))
+    registry.add(Tool(
+        name="desktop.drag",
+        description="Drag between two points inside one visible window. Both points are checked against the window bounds; always asks the user first.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "minLength": 1, "maxLength": 300},
+                "start_x": {"type": "integer", "minimum": 0},
+                "start_y": {"type": "integer", "minimum": 0},
+                "end_x": {"type": "integer", "minimum": 0},
+                "end_y": {"type": "integer", "minimum": 0},
+            },
+            "required": ["title", "start_x", "start_y", "end_x", "end_y"],
+            "additionalProperties": False,
+        },
+        sensitivity="desktop_action",
+        execute=_drag,
+        approval_required=True,
+    ))
+
+
+def _desktop() -> Any:
+    try:
+        from pywinauto import Desktop
+    except ImportError as exc:
+        raise RuntimeError("Windows desktop tools require the optional dependency: pip install 'jarvis-local[desktop]'.") from exc
+    return Desktop(backend="uia")
+
+
+def _find_window(title: str) -> Any:
+    needle = title.casefold()
+    matches = [window for window in _desktop().windows(visible_only=True) if needle in str(window.window_text()).casefold()]
+    if not matches:
+        raise LookupError(f"No visible window matched {title!r}.")
+    if len(matches) > 1:
+        names = [str(window.window_text()) for window in matches[:8]]
+        raise LookupError(f"Window title is ambiguous; use a more specific title. Matches: {names}")
+    return matches[0]
+
+
+def _list_windows(_args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
+    result = []
+    for window in _desktop().windows(visible_only=True):
+        try:
+            title = str(window.window_text()).strip()
+            if not title:
+                continue
+            info = window.element_info
+            result.append({"title": title[:300], "process_id": int(info.process_id), "class_name": str(info.class_name)[:160]})
+        except Exception:
+            continue
+    return {"windows": result[:100], "count": min(len(result), 100)}
+
+
+def _inspect_window(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
+    window = _find_window(args["title"])
+    limit = max(1, min(int(args.get("limit", 80)), 150))
+    return {"window": str(window.window_text()), **_inspect_controls(window, limit)}
+
+
+def _inspect_controls(window: Any, limit: int) -> dict[str, Any]:
+    controls = []
+    for control in window.descendants():
+        if len(controls) >= limit:
+            break
+        try:
+            info = control.element_info
+            name = str(info.name or "").strip()
+            control_type = str(info.control_type or "")
+            if not name and control_type not in {"Edit", "Document", "Pane", "Group", "Tab", "List", "Tree", "Table"}:
+                continue
+            rect = info.rectangle
+            controls.append({
+                "name": name[:250],
+                "control_type": control_type[:80],
+                "automation_id": str(info.automation_id or "")[:160],
+                "enabled": bool(info.enabled),
+                "visible": bool(info.visible),
+                "rectangle": {"left": int(rect.left), "top": int(rect.top), "right": int(rect.right), "bottom": int(rect.bottom)},
+            })
+        except Exception:
+            continue
+    return {"controls": controls, "count": len(controls)}
+
+
+def _capture_window(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
+    window = _find_window(args["title"])
+    return {
+        "captured": True,
+        "window": str(window.window_text())[:300],
+        **capture_window_image(window),
+    }
+
+
+def _observe_window(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
+    """Collect accessibility state and an optional visual layer from one window handle."""
+    window = _find_window(args["title"])
+    title = str(window.window_text())[:300]
+    limit = max(1, min(int(args.get("limit", 80)), 150))
+    include_screenshot = bool(args.get("include_screenshot", False))
+
+    layers: dict[str, dict[str, Any]] = {}
+    result: dict[str, Any] = {"window": title, "layers": layers}
+
+    started = time.perf_counter()
+    try:
+        layers["uia"] = {
+            "status": "available",
+            **_inspect_controls(window, limit),
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
+        }
+    except Exception as exc:
+        layers["uia"] = {
+            "status": "unavailable",
+            "error": type(exc).__name__,
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
+        }
+
+    if include_screenshot:
+        started = time.perf_counter()
+        try:
+            screenshot = capture_window_image(window)
+            result.update(screenshot)
+            result["captured"] = True
+            layers["screenshot"] = {
+                "status": "available",
+                "width": screenshot["width"],
+                "height": screenshot["height"],
+                "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
+            }
+        except Exception as exc:
+            layers["screenshot"] = {
+                "status": "unavailable",
+                "error": type(exc).__name__,
+                "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
+            }
+    else:
+        layers["screenshot"] = {"status": "not_requested", "elapsed_ms": 0}
+
+    statuses = [layer["status"] for layer in layers.values()]
+    available = sum(status == "available" for status in statuses)
+    requested = sum(status != "not_requested" for status in statuses)
+    result["status"] = "complete" if available == requested else "partial" if available else "unavailable"
+    return result
+
+
+def _click_control(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
+    window = _find_window(args["title"])
+    needle = args["control"].strip().casefold()
+    matches = []
+    for control in window.descendants():
+        try:
+            if str(control.element_info.name or "").strip().casefold() == needle and control.is_enabled() and control.is_visible():
+                matches.append(control)
+        except Exception:
+            continue
+    if len(matches) != 1:
+        raise LookupError(f"Expected one enabled visible control named {args['control']!r}; found {len(matches)}. Inspect the window and choose a unique control.")
+    matches[0].click_input()
+    return {"clicked": args["control"], "window": str(window.window_text())}
+
+
+def _click_at(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
+    window = _find_window(args["title"])
+    rect = window.rectangle()
+    x, y = int(args["x"]), int(args["y"])
+    if x < 0 or y < 0 or x >= rect.width() or y >= rect.height():
+        raise ValueError(f"Coordinates must be within the window bounds ({rect.width()}x{rect.height()}).")
+    window.click_input(coords=(x, y))
+    return {"clicked_at": {"x": x, "y": y}, "window": str(window.window_text())}
+
+
+def _type_text(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
+    window = _find_window(args["title"])
+    window.set_focus()
+    text = args["text"]
+    # Pywinauto uses brace expressions for special keys. Escape braces so this
+    # action inserts the requested text literally instead of interpreting it.
+    escaped = text.replace("{", "{{}").replace("}", "{}}")
+    from pywinauto.keyboard import send_keys
+
+    send_keys(escaped, with_spaces=True, pause=0.001)
+    return {"typed_characters": len(text), "window": str(window.window_text())}
+
+
+def _set_text_field(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
+    window = _find_window(args["title"])
+    field_result = set_named_edit_value(window, args["field"], args["value"], label="desktop text field")
+    return {"filled": args["field"], **field_result, "window": str(window.window_text())}
+
+
+def _set_form_control(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
+    window = _find_window(args["title"])
+    control_types = {"checkbox": ("CheckBox",), "dropdown": ("ComboBox",)}
+    control = find_named_control(
+        window,
+        args["field"],
+        control_types=control_types[args["control_type"]],
+        label=args["control_type"],
+    )
+    result = set_form_control_value(control, args["control_type"], args["value"])
+    return {"field": args["field"], "control_type": args["control_type"], **result, "window": str(window.window_text())}
+
+
+def _press_keys(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
+    window = _find_window(args["title"])
+    pieces = [part.strip().upper() for part in re.split(r"\s*\+\s*", args["keys"]) if part.strip()]
+    allowed = {"CTRL", "CONTROL", "ALT", "SHIFT", "WIN", "ENTER", "TAB", "ESC", "ESCAPE", "SPACE", "BACKSPACE", "DELETE", "HOME", "END", "PAGEUP", "PAGEDOWN", "UP", "DOWN", "LEFT", "RIGHT"}
+    allowed.update({chr(code) for code in range(ord("A"), ord("Z") + 1)})
+    allowed.update(str(number) for number in range(10))
+    allowed.update(f"F{number}" for number in range(1, 25))
+    if not pieces or any(part not in allowed for part in pieces):
+        raise ValueError("Only named keys and CTRL/ALT/SHIFT/WIN combinations are allowed.")
+    modifiers = {"CTRL": "^", "CONTROL": "^", "ALT": "%", "SHIFT": "+", "WIN": "#"}
+    key_names = {"PAGEUP": "PGUP", "PAGEDOWN": "PGDN", "ESCAPE": "ESC", "CONTROL": "CTRL"}
+    sequence = "".join(modifiers.get(part, "") for part in pieces[:-1]) + "{" + key_names.get(pieces[-1], pieces[-1]) + "}"
+    window.set_focus()
+    from pywinauto.keyboard import send_keys
+
+    send_keys(sequence, pause=0.001)
+    return {"keys_pressed": "+".join(pieces), "window": str(window.window_text())}
+
+
+def _scroll(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
+    window = _find_window(args["title"])
+    rect = window.rectangle()
+    has_x, has_y = "x" in args, "y" in args
+    if has_x != has_y:
+        raise ValueError("Provide both x and y to choose a scroll point, or omit both to use the window center.")
+    if has_x:
+        x, y = int(args["x"]), int(args["y"])
+        _validate_point(x, y, rect.width(), rect.height())
+    else:
+        x, y = rect.width() // 2, rect.height() // 2
+    amount = max(1, min(int(args.get("amount", 3)), 10))
+    direction = args["direction"]
+    if direction not in {"up", "down"}:
+        raise ValueError("Scroll direction must be 'up' or 'down'.")
+
+    from pywinauto.mouse import scroll
+
+    window.set_focus()
+    scroll(
+        coords=(int(rect.left) + x, int(rect.top) + y),
+        wheel_dist=amount if direction == "up" else -amount,
+    )
+    return {"scrolled": direction, "amount": amount, "window": str(window.window_text())}
+
+
+def _drag(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
+    window = _find_window(args["title"])
+    rect = window.rectangle()
+    start = (int(args["start_x"]), int(args["start_y"]))
+    end = (int(args["end_x"]), int(args["end_y"]))
+    width, height = rect.width(), rect.height()
+    _validate_point(start[0], start[1], width, height)
+    _validate_point(end[0], end[1], width, height)
+    source = (int(rect.left) + start[0], int(rect.top) + start[1])
+    destination = (int(rect.left) + end[0], int(rect.top) + end[1])
+    window.set_focus()
+    window.drag_mouse_input(dst=destination, src=source, button="left", absolute=True)
+    return {"dragged_from": {"x": start[0], "y": start[1]}, "dragged_to": {"x": end[0], "y": end[1]}, "window": str(window.window_text())}
+
+
+def _validate_point(x: int, y: int, width: int, height: int) -> None:
+    if width <= 0 or height <= 0:
+        raise ValueError("The selected window has no usable area.")
+    if x < 0 or y < 0 or x >= width or y >= height:
+        raise ValueError(f"Coordinates must be within the window bounds ({width}x{height}).")

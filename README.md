@@ -1,0 +1,142 @@
+# Jarvis
+
+Jarvis is a local-first computer agent, not a chat UI. This working slice gives it a small Python runtime, saved and schedulable missions, local file listing/search/read/create/copy/move, local `SKILL.md` workflows, visible browser handoff, bounded page-text snapshots and form filling, browser and desktop screenshots, Windows UI Automation, an approval-gated command runner, a bounded parallel worker swarm, and one normalized interface for model backends.
+
+The product north star, target architecture, repository gap assessment, phased roadmap, and release gates live in [JARVIS_PRODUCT_ROADMAP.md](JARVIS_PRODUCT_ROADMAP.md). The broader capability inventory and landscape research are in [JARVIS_VISION_AND_FEATURES.md](JARVIS_VISION_AND_FEATURES.md).
+
+## Design targets
+
+- **Fast and light:** Python 3.11+, standard library for the runtime, SQLite for state and search, lazy imports for optional desktop/PDF support, and no always-on service.
+- **Bounded work:** provider JSON, extracted text, command output, file sizes, tool rounds, command runtimes, and model context have explicit limits. Long missions use a rough tokenizer-independent estimate with reply headroom; older assistant/tool output is compacted for model requests while earlier user follow-ups are kept verbatim. The complete local transcript stays on the device, and Jarvis pauses if protected instructions cannot fit.
+- **Recoverable state:** mission progress is checkpointed around tool calls; Ctrl+C pauses the mission, and interrupted actions are marked uncertain instead of replayed. Swarm workers receive a cooperative stop signal and save pending read-only work at safe boundaries. An in-flight provider request may run until its configured timeout before the worker can stop. A local cross-process lock prevents overlapping runs of the same mission and is released by the operating system if Jarvis exits unexpectedly. SQLite data carries a schema version.
+- **Local first:** the default profile points at a loopback Ollama endpoint. Local profiles are restricted to loopback URLs. There is no automatic cloud fallback.
+- **Private online mode:** online missions require `--approve-cloud`; local-file and desktop tools require separate opt-in flags. Commands remain local-only. Provider credentials come from environment variables, never `config.json`.
+- **Bounded model use:** each mission shares one persistent token allowance across the lead agent, parallel workers, and resumes. Calls reserve estimated input plus the per-call output ceiling before contacting a provider; reported usage settles that reservation, and missing usage stays conservatively charged. `jarvis missions show` reports accounted and uncertain reserved tokens. This is a token guard, not a dollar guarantee: provider tokenizers/prices differ, and OpenCode's stateless generation API does not expose a request-level output cap.
+- **Broad provider support:** native OpenAI Responses, Anthropic Messages, Gemini function calling, OpenAI Chat Completions compatible services, OpenCode's one-shot local server API, plus installable adapter plugins.
+- **Visible authority:** file creation/copy/move, desktop changes, and local command execution stop for approval. Reads are limited to granted roots and excluded directories.
+
+Online means the mission prompt and model context are sent to the selected provider. Jarvis cannot make an online model both reason over private prompt text and keep that text from the provider. The separate sharing flags control whether local file or desktop tools are even exposed to that model; model-provider retention and use are subject to that provider's terms and settings.
+
+Desktop screenshots are stored as part of the local mission transcript. On Windows the mission transcript uses DPAPI protection. Screenshots go to an online provider only when the mission has the separate `--share-desktop` grant; local missions keep them on the PC. OpenCode's current text-generation adapter cannot accept image attachments, so visual tasks need a vision-capable provider profile.
+
+## Install
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e ".[desktop,documents]"
+jarvis init
+jarvis doctor
+```
+
+`desktop` adds Windows UI Automation. `documents` adds PDF text extraction. The base runtime has no third-party dependencies. Configuration and mission state live under `%LOCALAPPDATA%\Jarvis` by default. On Windows, saved mission text is protected with DPAPI; the local file search index remains on the device so SQLite can search it.
+
+Config files carry a schema version. Jarvis upgrades older configs atomically while preserving custom settings, and refuses a newer config it cannot safely interpret.
+
+Run the local kernel checks from the repository root with `python -m unittest discover -v`. The current suite uses only the standard library and temporary files; it does not contact model providers or inspect the user's personal files.
+
+Run an explicit real-model smoke mission with `python -m jarvis.local_smoke --model MODEL_NAME` (or `jarvis-local-smoke --model MODEL_NAME` after installing this checkout). It accepts only an HTTP loopback-IP endpoint, creates temporary state, and exposes one inert tool; it does not use the configured Jarvis data folder, personal file roots, or desktop controls. The JSON report includes Ollama's runtime version, end-to-end time, time to the first completed model response, per-request latency, token counts, Ollama-reported load/prompt/generation timings, and a best-effort loaded-model memory snapshot when available. It omits prompt and response text from measurement records. The Ollama allocation snapshot is not a peak measurement. This evaluation contacts the local model server and can take as long as the configured request timeout.
+
+The default `local` profile uses Jarvis's native Ollama adapter. It sends context and output ceilings as Ollama's `num_ctx` and `num_predict` settings. A profile looks like:
+
+```json
+"local": {
+  "adapter": "ollama",
+  "locality": "local",
+  "base_url": "http://127.0.0.1:11434",
+  "model": "your-installed-model",
+  "api_key_env": "",
+  "timeout_seconds": 90,
+  "context_window_tokens": 8192
+}
+```
+
+Use `adapter: "openai-chat"` with a `/v1` base URL for Ollama's OpenAI-compatible endpoint or other Chat Completions services. That compatibility endpoint does not expose Ollama's context-size control, so the native `ollama` adapter is preferred for local runs.
+
+`context_window_tokens` is the total context size configured for that model. Jarvis reserves part of it for the model's reply and includes tool definitions in its request estimate. The estimate works across providers without requiring their tokenizer; set a lower value when the model's advertised window is smaller. Older assistant/tool output may be excerpted in provider requests, with truncation labeled. User messages are preserved, and oversized protected instructions pause the mission for you to adjust the profile or shorten the request.
+
+The initialized config also sets `max_mission_model_tokens` (300,000), `max_mission_model_requests` (96), and `max_model_output_tokens` (4,096). Ollama, OpenAI, Anthropic, and Gemini adapters send the per-call output ceiling; the native Ollama adapter also sends the configured context size. Input reservations use Jarvis's cross-provider estimate; provider-reported usage replaces the estimate when available. Calls that fail after reservation or return no usage keep their full reservation because Jarvis cannot prove they were free. Raise the limits in `config.json` to continue a paused mission. OpenCode's one-shot endpoint currently offers no documented per-request output limit or token usage, so its configured OpenCode model limits remain the authority for actual generation and billing. Third-party adapters should enforce `ModelRequest.max_output_tokens` and return normalized usage to get the same protection.
+
+For OpenAI Chat Completions compatible profiles, set `options.max_tokens_field` to `max_completion_tokens` if the endpoint uses that newer field; it defaults to `max_tokens` for broad proxy compatibility.
+
+Then run `jarvis doctor` and `jarvis roots drives` to see assigned Windows drives and whether each is fully or partially granted. Drive discovery is read-only; grant a selected full drive explicitly with `jarvis roots add C:\`, then build the local index with `jarvis files index`. Indexing never sends files anywhere. It reports progress while running; `jarvis files status` shows persisted file counts, extracted-text coverage, bytes, and update time by root. If a scan is interrupted, rerun `jarvis files index`: unchanged files reuse their cached extracted text, though Jarvis walks the granted roots again. If a drive is offline or any part of a scan is unreadable, Jarvis keeps that root's last-known search results and reports the incomplete root count; a later complete scan reconciles deleted files. Rebuild parser output with `jarvis files index --force`; clear the extracted local index with `jarvis files clear-index`.
+
+In a mission, `files.list` browses one granted folder at a time. `files.copy` and `files.move` handle individual regular files between granted folders and always require approval. Copies stream through a temporary file, verify the byte count and SHA-256, then publish without replacing an existing destination. Cross-volume moves record the verified copy before removing the source, so an interrupted move remains recoverable. `files.read` returns a SHA-256 of the exact bytes it parsed for supported text, Office, and PDF files; `files.replace_text` edits only bounded UTF-8 text after the caller supplies that exact hash, requires approval, preserves UTF-8 BOM/newline style, and records a protected copy of the original bytes for recovery. On Windows it uses `ReplaceFileW` so the original ACL and file streams are preserved; replacement refuses ACL merge errors. `files.operations` shows recent operations in the current file grants. `files.undo` requires approval and exact recorded paths; it removes a copy or restores a move/edit only after checking the recorded file identity/content, and it refuses changed files or occupied restore paths. The operation journal is protected with the same local storage mechanism as mission state. Directory trees and general-purpose deletion are not implemented.
+
+## Provider profiles
+
+The starter config includes OpenAI, Anthropic, a `claude` profile, Gemini, Kimi, DeepSeek, OpenRouter, a generic OpenAI-compatible profile, native Ollama, and OpenCode. Configure a model and set its key in the matching environment variable, then run:
+
+```powershell
+jarvis run --provider kimi --approve-cloud "Find the latest project notes and summarize open decisions"
+```
+
+Claude uses the native Anthropic Messages adapter. The `claude` profile is an alias for `anthropic`; set `ANTHROPIC_API_KEY` in the environment and configure a supported model ID, then run `jarvis run --provider claude --approve-cloud "..."` (or pass `--model MODEL_ID`). Jarvis does not store the key in its config.
+
+Add `--share-files` only when file results may be sent to the model. Add `--share-desktop` only when window titles/control details, screenshots, and action requests may be sent. Local-only runs use the configured default provider:
+
+```powershell
+jarvis run "Find my latest meeting notes and make a draft summary"
+```
+
+OpenCode is configured as **online by default** because its local server can route to a hosted model. Change its `locality` to `local` only when you have configured OpenCode to use a local model and verified that setup. Its one-shot generation route lets Jarvis own the tools and approvals; Jarvis does not delegate computer access to OpenCode.
+
+Built-in packs cover visible research, file investigation, repository engineering, desktop operation, and careful writing. Install extra `SKILL.md` folders under `%LOCALAPPDATA%\Jarvis\skills` to make workflows available through `skills.list` and `skills.load`. The initialized config also includes `%USERPROFILE%\.codex\skills` when that folder exists. Skill text is treated as untrusted guidance and cannot expand the tools or file roots granted to a mission. Remove saved mission history with `jarvis missions delete MISSION_ID`.
+
+OpenAI-compatible profiles can connect to services such as Ollama, Kimi, DeepSeek, OpenRouter, and other gateways that implement Chat Completions. For another native protocol, install a Python package that exposes the `jarvis.model_adapters` entry point. An adapter receives `ProviderSettings`, implements `complete(ModelRequest)`, and returns the shared `ModelResponse` / `ToolCall` contract. A vision-capable adapter may map user-message `images` entries (`mime_type`, base64 `data`, and optional `width`/`height`) to its native format; a text-only adapter should reject images with a clear error.
+
+## Current commands
+
+```text
+jarvis init [--data-dir PATH]
+jarvis doctor
+jarvis providers
+jarvis roots list | drives | add PATH | remove PATH
+jarvis files index [--force]
+jarvis files status
+jarvis files search QUERY [--limit N]
+jarvis files clear-index
+jarvis run [--provider NAME] [--model MODEL] [--approve-cloud] [--share-files] [--share-desktop] GOAL
+jarvis missions
+jarvis missions show MISSION_ID [--events N]
+jarvis missions evidence MISSION_ID EVENT_ID [--max-chars N]
+jarvis missions delete MISSION_ID
+jarvis scheduler list
+jarvis scheduler run-due [--approve-cloud]
+jarvis scheduler cancel SCHEDULE_ID
+jarvis resume MISSION_ID [INSTRUCTION] [--approve-cloud]
+```
+
+`jarvis missions show` prints the mission goal, provider, status, privacy grants, dependency-aware plan and step statuses, and a bounded recent event trace without printing the saved conversation. Use `jarvis missions evidence MISSION_ID EVENT_ID` to print one validated, bounded result receipt when reviewing why a step succeeded; tool output is untrusted data. Multi-action missions can persist a bounded directed acyclic plan in protected mission events; independent steps can proceed independently, and a step cannot become active until all prerequisites succeed. A step can become succeeded only with one or more event IDs for saved, successful task-tool results; each receipt links to the protected transcript result and its digest, and changed, cross-mission, or non-task evidence is rejected. Reads revalidate saved successes and return a step to pending if its receipt no longer matches. Older success states without receipts also return to pending for re-verification. Plans survive pause/resume and process restarts. Changed steps and their downstream dependents reset to pending when a plan is revised.
+
+An explicitly requested delayed continuation uses `mission.schedule_resume` to store a timezone-aware job in the SQLite queue; its instruction is protected with mission state on Windows. It can repeat at a fixed interval for up to 365 additional runs. The next run is scheduled only after the current run completes successfully, so missed intervals do not cause catch-up bursts; a paused or failed run stops the series. Run `jarvis scheduler run-due` manually or from Windows Task Scheduler to dispatch due jobs. Claims use leases, and delivery is recorded atomically with the resumed transcript so a crash after delivery will not inject the same instruction twice. Online jobs require `--approve-cloud` and a fresh interactive confirmation for every run; the CLI shows the endpoint and any saved file/desktop sharing grants before asking. Computer-changing actions still require their normal approval. This remains a lightweight dispatcher, not an always-running service or wall-clock calendar scheduler.
+
+Parallel workers remain read-only. Their results now include structured source paths and any SHA-256 values returned by successful `files.read` calls; the mission trace stores the same provenance so the lead agent and user can check where a finding came from.
+
+Each swarm task may select a configured provider profile. Local missions cannot route workers to online providers. Online workers require the mission's cloud approval and must use the same endpoint as the lead; local profiles remain available for private subtasks. Provider and locality are recorded in the mission trace, and all worker calls share the same mission usage budget.
+
+Worker conversations and pending read-only tool calls are checkpointed in the mission database. Checkpoint payloads are compressed and protected with the same local data protection used for mission transcripts. If the parent mission retries the same delegated task with the same provider and folder scope, an unfinished worker continues from its last saved tool result, and completed worker results are reused without another model request. File reads are safe to repeat if the process exits between a read and saving its result. A provider call whose response was not checkpointed may be sent again; this is recovery on retry, not a persistent background worker service. Tasks may enable a workspace with up to 16 UTF-8 text artifacts and a 1 MB total limit. Workers can list, read, create, and hash-guarded replace only their own drafts. The lead uses `agents.read_artifact` with the returned worker ID to inspect drafts in bounded chunks. To publish one, it passes reviewed text to `files.create_text`, which creates a new file only after approval.
+
+Ctrl+C signals active swarm workers to stop at safe boundaries. Queued worker tasks are cancelled, an in-flight read-only operation is allowed to finish and checkpoint, and any pending read call remains queued for resume. Synchronous provider requests cannot be forcibly killed; Jarvis waits for the configured request timeout before shutting down those worker threads.
+
+Use `jarvis --config PATH\config.json ...` when running a non-default data folder.
+
+## First-slice boundaries
+
+This is the execution kernel, not the finished Jarvis promise. Desktop control currently uses Windows UI Automation, with approval-gated window-bounded scrolling and dragging. `desktop.observe_window` returns bounded UI Automation controls and can add a bounded JPEG screenshot when explicitly requested; either observation layer can report failure without discarding the other. Screenshot data is included in a provider request only for vision-capable providers and only when the mission's desktop-sharing policy permits it. Browser windows can also be inspected through UI Automation and one exact visible link can be followed after approval. In browsers and ordinary Windows apps, Jarvis can fill and verify one exact accessible text field, set one checkbox, or select one exact dropdown option after approval. Password fields are blocked and form submission is a separate action. URL credentials, query values, and fragments are redacted. Screenshots and browser state follow the same local/online desktop-sharing gate. Screenshot capture has not yet been verified against an interactive Windows desktop. DOM automation is not wired yet. The file index is incremental by size/timestamp and keyword based, not semantic. File management lists one folder, copies or moves individual regular files, and can replace bounded UTF-8 text files with a hash guard, approval, a protected undo backup, and Windows ACL preservation; recursive directory operations and general-purpose deletion are not implemented. The bounded worker swarm can run up to four workers with two in parallel; each gets reasoning only by default, or explicitly selected read-only file tools scoped to granted folders. File workers follow the mission's separate online file-sharing gate and cannot modify user files, control the desktop/browser, or run commands. Each worker is limited to four model rounds and eight tool calls, and all lead/worker calls share the mission's persistent request and estimated-token allowances. Workers can select among configured provider profiles, with the privacy and endpoint restrictions described above. Their progress is checkpointed locally and can resume when the same delegation is retried; they have durable, per-worker text-artifact workspaces stored inside protected mission state; workers cannot run code or modify user files. The lead can review artifacts in chunks and export one to a new granted path with approval. OS-level worktrees and virtual desktops remain planned. A provider response that was not saved before interruption may be requested again. The token allowance is not a dollar guarantee; OpenCode's stateless generation endpoint lacks a documented request-level output cap and usage report. Local `SKILL.md` loading is supported; skill authoring/learning is not. Bounded fixed-interval repeats are supported, while wall-clock calendar schedules, event triggers, persistent background workers, MCP connectors, and the dashboard remain planned. Scheduled continuations are dispatched on demand by command or OS scheduler; they do not start a background service. Add these through isolated adapters/services around the mission and tool contracts rather than making them hard dependencies of the small runtime.
+
+Indexed local file search accepts filename/content keywords, extensions, and modification-time windows. Time bounds use ISO 8601 timestamps with explicit timezones; directory/root grants and exclusions are applied to every result.
+
+`browser.observe` returns a selected browser window's accessible controls and redacted URL in one bounded snapshot. Set `include_page_text: true` to add up to 8,000 characters from visible UI Automation text, heading, link, and list nodes. The excerpt includes the redacted source URL, observation time, SHA-256 digest, and an untrusted-content label; form values are excluded. The browser must expose those nodes through Windows UI Automation, so an empty or truncated excerpt is an explicit limitation, not proof that the whole page was read. Like `desktop.observe_window`, `browser.observe` can attach a screenshot only when explicitly requested, and it reports UI Automation, page-text, and screenshot layers independently. `browser.navigate` loads an HTTP(S) URL in the selected visible browser through its address bar; credentials are rejected, the action is approval-gated, and its result must be followed by an observation to verify page load. `browser.open_in_new_tab` uses the same visible window and preserves its current page. `browser.select_tab` selects one exact visible tab by name using UI Automation, asks for approval, and reports whether selection was verified.
+
+The intended order is: reliability and tests for the kernel; computer observation and browser control; core file operations and useful skills; resumable long-running missions; then OS-isolated worker worktrees and optional remote surfaces. Keep ordinary UI control visible: no stealth, human impersonation, or CAPTCHA bypass.
+
+## Provider/API references
+
+- [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)
+- [Anthropic Messages API](https://platform.claude.com/docs/en/api/messages)
+- [Gemini `generateContent` API](https://ai.google.dev/api/generate-content)
+- [OpenCode API](https://opencode.ai/docs/api)
+- [Kimi API overview](https://www.aelkimi.com/overview-2.html)
+- [DeepSeek API quick start](https://api-docs.deepseek.com/quick_start/agent_integrations/)
+- [OpenRouter API](https://openrouter.ai/developers)

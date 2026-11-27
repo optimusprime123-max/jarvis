@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jarvis-local"
+version = "0.1.0"
+description = "A local-first computer-use agent with explicit online privacy controls"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+desktop = ["pywinauto>=0.6.8"]
+documents = ["pypdf>=4.0"]
+
+[project.scripts]
+jarvis = "jarvis.cli:main"
+jarvis-local-smoke = "jarvis.local_smoke:main"
+
+[tool.setuptools.packages.find]
+include = ["jarvis*"]
+
+[tool.setuptools.package-data]
+jarvis = ["skills/*/SKILL.md"]
