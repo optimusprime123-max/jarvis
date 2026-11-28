@@ -17,7 +17,9 @@ from typing import Any
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
+MAX_RESEARCH_SOURCES_PER_MISSION = 100
+MAX_RESEARCH_SOURCE_TEXT_CHARS = 32_000
 
 
 class StorageError(RuntimeError):
@@ -190,6 +192,15 @@ class StateStore:
                     kind TEXT NOT NULL,
                     details BLOB NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS research_sources (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+                    retrieved_at TEXT NOT NULL,
+                    content_sha256 TEXT NOT NULL,
+                    payload BLOB NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS research_sources_mission_idx
+                    ON research_sources(mission_id, id);
                 CREATE TABLE IF NOT EXISTS mission_schedules (
                     id TEXT PRIMARY KEY,
                     mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
@@ -315,6 +326,9 @@ class StateStore:
                         "CHECK(occurrences >= 0)"
                     )
                 self._db.execute("PRAGMA user_version = 7")
+            if current_version < 8:
+                # v8 adds an encrypted, mission-scoped ledger for fetched web evidence.
+                self._db.execute("PRAGMA user_version = 8")
 
     def create_mission(
         self,
@@ -567,6 +581,7 @@ class StateStore:
         mission_id: str,
         messages: list[dict[str, Any]],
         provider_name: str = "saved_profile",
+        web_access_approved: bool = False,
     ) -> None:
         now = _utc_now()
         with self._lock, self._db:
@@ -604,7 +619,16 @@ class StateStore:
             )
             self._db.execute(
                 "INSERT INTO mission_events(mission_id, created_at, kind, details) VALUES (?, ?, ?, ?)",
-                (mission_id, now, "mission_resumed", self._cipher.protect(_json_bytes({"scheduled": True, "provider": provider_name}))),
+                (
+                    mission_id,
+                    now,
+                    "mission_resumed",
+                    self._cipher.protect(_json_bytes({
+                        "scheduled": True,
+                        "provider": provider_name,
+                        "web_access_approved": web_access_approved,
+                    })),
+                ),
             )
 
     def finish_mission_schedule(self, schedule_id: str, result_status: str, error: str | None = None) -> None:
@@ -1137,6 +1161,87 @@ class StateStore:
                 (mission_id, _utc_now(), kind, self._cipher.protect(_json_bytes(details))),
             )
         return int(cursor.lastrowid)
+
+    def add_research_source(self, mission_id: str, source: dict[str, Any]) -> int:
+        if not isinstance(mission_id, str) or not mission_id:
+            raise ValueError("A research source requires a mission ID.")
+        if not isinstance(source, dict):
+            raise ValueError("A research source must be an object.")
+        required = ("url", "title", "retrieved_at", "content_sha256", "text")
+        if any(not isinstance(source.get(key), str) for key in required):
+            raise ValueError("A research source is missing required text metadata.")
+        if len(source["text"]) > MAX_RESEARCH_SOURCE_TEXT_CHARS:
+            raise ValueError("The saved research source exceeds the local text limit.")
+        payload = _json_bytes(source)
+        if len(payload) > 128_000:
+            raise ValueError("The saved research source exceeds the local storage limit.")
+        retrieved_at = source["retrieved_at"]
+        content_sha256 = source["content_sha256"]
+        if len(content_sha256) != 64 or any(char not in "0123456789abcdef" for char in content_sha256):
+            raise ValueError("The research source content hash is invalid.")
+        if hashlib.sha256(source["text"].encode("utf-8")).hexdigest() != content_sha256:
+            raise ValueError("The research source hash does not match its saved text.")
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            count = self._db.execute(
+                "SELECT COUNT(*) FROM research_sources WHERE mission_id=?", (mission_id,)
+            ).fetchone()[0]
+            if int(count) >= MAX_RESEARCH_SOURCES_PER_MISSION:
+                raise StorageError(
+                    f"A mission can save at most {MAX_RESEARCH_SOURCES_PER_MISSION} web sources."
+                )
+            cursor = self._db.execute(
+                "INSERT INTO research_sources(mission_id, retrieved_at, content_sha256, payload) VALUES (?, ?, ?, ?)",
+                (mission_id, retrieved_at, content_sha256, self._cipher.protect(payload)),
+            )
+        return int(cursor.lastrowid)
+
+    def list_research_sources(self, mission_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        if not isinstance(mission_id, str) or not mission_id:
+            raise ValueError("A research source query requires a mission ID.")
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError("Research source limit must be an integer.")
+        bounded_limit = max(1, min(limit, 50))
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, retrieved_at, content_sha256, payload FROM research_sources "
+                "WHERE mission_id=? ORDER BY id DESC LIMIT ?",
+                (mission_id, bounded_limit),
+            ).fetchall()
+        sources: list[dict[str, Any]] = []
+        for row in rows:
+            source = json.loads(self._cipher.unprotect(row["payload"]).decode("utf-8"))
+            if not isinstance(source, dict):
+                raise StorageError("A saved research source is malformed.")
+            sources.append({
+                **source,
+                "source_id": int(row["id"]),
+                "retrieved_at": str(row["retrieved_at"]),
+                "content_sha256": str(row["content_sha256"]),
+            })
+        return sources
+
+    def get_research_source(self, mission_id: str, source_id: int) -> dict[str, Any] | None:
+        if not isinstance(mission_id, str) or not mission_id:
+            raise ValueError("A research source read requires a mission ID.")
+        if isinstance(source_id, bool) or not isinstance(source_id, int) or source_id < 1:
+            raise ValueError("Research source ID must be a positive integer.")
+        with self._lock:
+            row = self._db.execute(
+                "SELECT retrieved_at, content_sha256, payload FROM research_sources WHERE mission_id=? AND id=?",
+                (mission_id, source_id),
+            ).fetchone()
+        if row is None:
+            return None
+        source = json.loads(self._cipher.unprotect(row["payload"]).decode("utf-8"))
+        if not isinstance(source, dict):
+            raise StorageError("A saved research source is malformed.")
+        return {
+            **source,
+            "source_id": source_id,
+            "retrieved_at": str(row["retrieved_at"]),
+            "content_sha256": str(row["content_sha256"]),
+        }
 
     def reserve_mission_model_call(
         self,

@@ -64,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--approve-cloud", action="store_true", help="Approve sending this mission and its context to an online provider")
     run.add_argument("--share-files", action="store_true", help="Allow local-file tools in this online mission; requires a separate flag")
     run.add_argument("--share-desktop", action="store_true", help="Allow desktop-state and desktop-action tools in this online mission")
+    run.add_argument("--allow-web", action="store_true", help="Allow this mission to send minimized search queries and public HTTPS URLs to web hosts")
     run.set_defaults(handler=_run)
 
     missions = sub.add_parser("missions", help="List saved local missions")
@@ -90,6 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_due = schedule_actions.add_parser("run-due", help="Dispatch due continuations; call from an OS scheduler for background timing")
     run_due.add_argument("--limit", type=int, default=10)
     run_due.add_argument("--approve-cloud", action="store_true", help="Explicitly approve online mission context for this dispatch")
+    run_due.add_argument("--allow-web", action="store_true", help="Explicitly allow public web research for this dispatch")
     run_due.set_defaults(handler=_scheduler_run_due)
     schedule_cancel = schedule_actions.add_parser("cancel", help="Cancel one pending continuation")
     schedule_cancel.add_argument("schedule_id")
@@ -99,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("mission_id")
     resume.add_argument("instruction", nargs="*")
     resume.add_argument("--approve-cloud", action="store_true", help="Approve sending this continuation and mission context to an online provider")
+    resume.add_argument("--allow-web", action="store_true", help="Allow this continuation to send search queries and public HTTPS URLs to web hosts")
     resume.set_defaults(handler=_resume)
     return parser
 
@@ -308,6 +311,8 @@ def _run(args: argparse.Namespace) -> int:
             print("Local file search/read tools are enabled for this online mission.")
         if args.share_desktop:
             print("Desktop state and control tools are enabled for this online mission.")
+    if args.allow_web:
+        print("Web research enabled: minimized queries and requested public HTTPS URLs go to public web hosts; web tools do not send local files or desktop state.")
 
     with StateStore(settings.database_path) as store:
         runner = MissionRunner(settings, store, provider_name, provider_settings, _approval_prompt)
@@ -316,6 +321,7 @@ def _run(args: argparse.Namespace) -> int:
             approve_cloud_prompt=args.approve_cloud,
             share_files=args.share_files,
             share_desktop=args.share_desktop,
+            allow_web=args.allow_web,
         )
     _print_result(result)
     return 0 if result.status == "completed" else 1
@@ -404,6 +410,8 @@ def _scheduler_list(args: argparse.Namespace) -> int:
 def _scheduler_run_due(args: argparse.Namespace) -> int:
     settings = _settings(args)
     processed = 0
+    if args.allow_web:
+        print("Web research enabled for this dispatch: minimized queries and requested public HTTPS URLs may be sent to public web hosts.")
     with StateStore(settings.database_path) as store:
         due_schedules = store.list_due_mission_schedules(limit=args.limit)
         if not due_schedules:
@@ -459,6 +467,7 @@ def _scheduler_run_due(args: argparse.Namespace) -> int:
                     approve_cloud_prompt=args.approve_cloud,
                     schedule_id=schedule["id"],
                     schedule_claim_token=schedule["claim_token"],
+                    allow_web=args.allow_web,
                 )
                 store.finish_mission_schedule(schedule["id"], result.status)
                 _print_result(result)
@@ -498,8 +507,15 @@ def _resume(args: argparse.Namespace) -> int:
         if provider_settings.locality == "online":
             host = urlparse(provider_settings.base_url).hostname or provider_settings.base_url
             print(f"Online-profile approval active: this mission context may be relayed by {provider_name} (endpoint: {host}).")
+        if args.allow_web:
+            print("Web research enabled: minimized queries and requested public HTTPS URLs go to public web hosts; web tools do not send local files or desktop state.")
         runner = MissionRunner(settings, store, provider_name, provider_settings, _approval_prompt)
-        result = runner.resume(args.mission_id, " ".join(args.instruction).strip() or None, approve_cloud_prompt=args.approve_cloud)
+        result = runner.resume(
+            args.mission_id,
+            " ".join(args.instruction).strip() or None,
+            approve_cloud_prompt=args.approve_cloud,
+            allow_web=args.allow_web,
+        )
     _print_result(result)
     return 0 if result.status == "completed" else 1
 

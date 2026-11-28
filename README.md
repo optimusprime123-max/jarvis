@@ -1,6 +1,6 @@
 # Jarvis
 
-Jarvis is a local-first computer agent, not a chat UI. This working slice gives it a small Python runtime, saved and schedulable missions, local file listing/search/read/create/copy/move, local `SKILL.md` workflows, visible browser handoff, bounded page-text snapshots and form filling, browser and desktop screenshots, Windows UI Automation, an approval-gated command runner, a bounded parallel worker swarm, and one normalized interface for model backends.
+Jarvis is a local-first computer agent, not a chat UI. This working slice gives it a small Python runtime, saved and schedulable missions, local file listing/search/read/create/copy/move, opt-in web search and bounded fetch with an encrypted mission source ledger, local `SKILL.md` workflows, visible browser handoff, bounded page-text snapshots and form filling, browser and desktop screenshots, Windows UI Automation, an approval-gated command runner, a bounded parallel worker swarm, and one normalized interface for model backends.
 
 The product north star, target architecture, repository gap assessment, phased roadmap, and release gates live in [JARVIS_PRODUCT_ROADMAP.md](JARVIS_PRODUCT_ROADMAP.md). The broader capability inventory and landscape research are in [JARVIS_VISION_AND_FEATURES.md](JARVIS_VISION_AND_FEATURES.md).
 
@@ -10,7 +10,7 @@ The product north star, target architecture, repository gap assessment, phased r
 - **Bounded work:** provider JSON, extracted text, command output, file sizes, tool rounds, command runtimes, and model context have explicit limits. Long missions use a rough tokenizer-independent estimate with reply headroom; older assistant/tool output is compacted for model requests while earlier user follow-ups are kept verbatim. The complete local transcript stays on the device, and Jarvis pauses if protected instructions cannot fit.
 - **Recoverable state:** mission progress is checkpointed around tool calls; Ctrl+C pauses the mission, and interrupted actions are marked uncertain instead of replayed. Swarm workers receive a cooperative stop signal and save pending read-only work at safe boundaries. An in-flight provider request may run until its configured timeout before the worker can stop. A local cross-process lock prevents overlapping runs of the same mission and is released by the operating system if Jarvis exits unexpectedly. SQLite data carries a schema version.
 - **Local first:** the default profile points at a loopback Ollama endpoint. Local profiles are restricted to loopback URLs. There is no automatic cloud fallback.
-- **Private online mode:** online missions require `--approve-cloud`; local-file and desktop tools require separate opt-in flags. Commands remain local-only. Provider credentials come from environment variables, never `config.json`.
+- **Private online mode:** online model missions require `--approve-cloud`; web research requires a separate per-run `--allow-web` grant; local-file and desktop tools require their own opt-in flags. Web tools send only the minimized query or requested public HTTPS URL to public hosts, never local files or desktop state. Commands remain local-only. Provider credentials come from environment variables, never `config.json`.
 - **Bounded model use:** each mission shares one persistent token allowance across the lead agent, parallel workers, and resumes. Calls reserve estimated input plus the per-call output ceiling before contacting a provider; reported usage settles that reservation, and missing usage stays conservatively charged. `jarvis missions show` reports accounted and uncertain reserved tokens. This is a token guard, not a dollar guarantee: provider tokenizers/prices differ, and OpenCode's stateless generation API does not expose a request-level output cap.
 - **Broad provider support:** native OpenAI Responses, Anthropic Messages, Gemini function calling, OpenAI Chat Completions compatible services, OpenCode's one-shot local server API, plus installable adapter plugins.
 - **Visible authority:** file creation/copy/move, desktop changes, and local command execution stop for approval. Reads are limited to granted roots and excluded directories.
@@ -18,6 +18,20 @@ The product north star, target architecture, repository gap assessment, phased r
 Online means the mission prompt and model context are sent to the selected provider. Jarvis cannot make an online model both reason over private prompt text and keep that text from the provider. The separate sharing flags control whether local file or desktop tools are even exposed to that model; model-provider retention and use are subject to that provider's terms and settings.
 
 Desktop screenshots are stored as part of the local mission transcript. On Windows the mission transcript uses DPAPI protection. Screenshots go to an online provider only when the mission has the separate `--share-desktop` grant; local missions keep them on the PC. OpenCode's current text-generation adapter cannot accept image attachments, so visual tasks need a vision-capable provider profile.
+
+## Web research and evidence
+
+Web access is off by default, including for local-model missions. Grant it for one run with:
+
+```powershell
+jarvis run --provider local --model qwen3.5:4b --allow-web "Compare current evidence for these options"
+```
+
+For an online model, use both `--approve-cloud` and `--allow-web`: the first sends mission context to the selected model provider; the second allows search queries and requested public HTTPS URLs to reach their public hosts. Local-file and desktop access remain separate grants. A resumed mission needs a fresh `--allow-web`, as does each explicit `scheduler run-due --allow-web` dispatch.
+
+The built-in `DuckDuckGoHTMLBackend` uses DuckDuckGo's [non-JavaScript HTML interface](https://duckduckgo.com/duckduckgo-help-pages/features/non-javascript/) as a best-effort search adapter, not a guaranteed search API. It sends no cookies. Search snippets are leads; `research.fetch` retrieves bounded public HTTPS text pages, and `research.read_source` can reopen exact excerpts by mission-scoped source ID. Source content, URL, retrieval time, and content hash are saved in the local encrypted mission store. On Windows this uses DPAPI. Each mission can save up to 100 sources, each with at most 32,000 extracted text characters. Fetching is limited to public hosts on standard HTTPS, text content types, bounded response sizes, and a small redirect count; private network addresses, embedded credentials, non-HTTPS URLs, and token-like URL parameters are rejected. JavaScript-only, login-gated, and non-text sources are not supported by this fetcher.
+
+Jarvis can report source IDs, URLs, retrieval times, hashes, and exact excerpt offsets. This first slice does not automatically prove that every generated claim is entailed by its cited excerpt, track page changes over time, or provide a configured multi-provider search catalog. Treat citations as reviewable evidence and have Jarvis state when evidence is missing, stale, conflicting, or truncated.
 
 ## Install
 

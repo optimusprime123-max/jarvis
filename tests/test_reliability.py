@@ -2140,7 +2140,7 @@ class StorageAndFileTests(unittest.TestCase):
                     {"id": "finish", "title": "Finish", "success_condition": "Summary is delivered"},
                 ])
                 self.assertEqual(revised["revision"], 2)
-                self.assertEqual(SCHEMA_VERSION, 7)
+                self.assertEqual(SCHEMA_VERSION, 8)
 
             with StateStore(settings.database_path) as store:
                 loaded = store.load_mission(mission_id)

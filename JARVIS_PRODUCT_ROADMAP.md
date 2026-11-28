@@ -1,6 +1,6 @@
 # Jarvis Product Architecture and Build Roadmap
 
-**Updated:** 27 November 2026
+**Updated:** 28 November 2026
 
 **Status:** Active north star and implementation sequence
 **Product premise:** Jarvis is one persistent personal operator that turns a high-level outcome into coordinated, verified work across the user's computer, files, browser, research sources, and approved services.
@@ -89,7 +89,7 @@ The diagram describes target seams, not components that all exist today. The bui
 
 ## Current repository position
 
-This is a snapshot from source inspection on 27 November 2026. It is not a claim of production readiness.
+This is a snapshot from source inspection on 28 November 2026. It is not a claim of production readiness.
 
 | Area | Present foundation | Main gap before the product promise |
 |---|---|---|
@@ -97,7 +97,7 @@ This is a snapshot from source inspection on 27 November 2026. It is not a claim
 | Models | Normalized provider interface, OpenAI Responses/Chat, Anthropic, Gemini, native Ollama, OpenCode, and installable adapter entry points | “Compatible with anything” needs a documented capability contract and conformance suite; tool, vision, streaming, and usage features vary by endpoint |
 | Privacy and recovery | Local-first profile, explicit online/file/desktop grants, Windows DPAPI for mission data, budgets, run locks, interruption handling | Live verification across actual providers, Windows desktop flows, upgrades, and fault conditions remains incomplete |
 | Files and knowledge | User-granted roots, incremental lexical index, bounded format extraction, provenance-bearing reads, guarded file operations and undo | No semantic/project graph, cross-mission memory, live file watchers, or unified file/web evidence search |
-| Web and research | Visible-browser research workflow with search, navigation, inspection, and opt-in 8K-character page-text snapshots tagged with redacted URL/time/hash | No first-class search/fetch/crawl/source store, claim-to-evidence validation, freshness tracking, or research benchmark suite |
+| Web and research | Visible browser controls plus opt-in DuckDuckGo HTML search, bounded pinned public-HTTPS text fetch, exact source excerpts, and encrypted mission-scoped source records | Search backend is best-effort and code-injected; no claim-entailment validator, page-change freshness tracking, unified local/web retrieval, or research benchmark suite |
 | Computer control | Windows UI Automation, visible browser controls, screenshots, keyboard/mouse actions, approval checks | Narrow app coverage; no robust visual grounding and recovery loop, cross-app benchmark, or supported interactive-desktop proof |
 | Swarm | Bounded parallel workers, scoped read-only file research, checkpoints, provider routing, and private draft workspaces | Workers cannot operate apps or execute code; no isolated worktrees/desktops, richer specialist workflows, or measured swarm value |
 | Memory and proactive work | Mission history, plan checkpoints, manual due-job dispatcher and bounded repeat schedules | No user-governed cross-mission memory, opt-in trigger service, notification channel, or paired-device review |
@@ -143,9 +143,11 @@ The smoke report now records Ollama's runtime version, end-to-end time, time to 
 
 **Purpose:** let Jarvis connect web, browser, and approved local material into one traceable answer.
 
-- Add pluggable web search and fetch capabilities, with bounded pages, redirects, content types, and domain/network policy.
-- Store source metadata: canonical URL/path, title, timestamp, retrieval time, content hash, extracted spans, and trust/untrusted-content labels.
-- Produce claim-to-source citations and validate that cited spans support the generated claim; surface disagreements and stale evidence.
+**Observed progress (28 November 2026):** the first research slice adds a separate per-run `--allow-web` grant, a replaceable DuckDuckGo HTML search adapter, bounded HTTPS text retrieval with public-IP pinning and redirect revalidation, and an encrypted mission-scoped source ledger with exact excerpt offsets, retrieval time, and content hash. Search queries and requested public URLs are sent to their public hosts; web tools do not expose local files or desktop state. This is a best-effort search interface, not an SLA-backed API. Claim-to-excerpt entailment, source freshness, provider selection through config, local/web cross-retrieval, and evaluation remain open.
+
+- Add pluggable web search and fetch capabilities, with bounded pages, redirects, content types, and domain/network policy. The current built-in adapter covers best-effort HTML search and public HTTPS text fetch; configuration and additional provider adapters remain.
+- Store source metadata: canonical URL/path, title, timestamp, retrieval time, content hash, extracted spans, and trust/untrusted-content labels. The current local ledger stores mission-scoped fetched text encrypted with its source metadata.
+- Produce claim-to-source citations and validate that cited spans support the generated claim; surface disagreements and stale evidence. Source IDs, hashes, retrieval times, and exact excerpts are now available, but claim entailment and page-change freshness are not yet verified automatically.
 - Unify local file index, active browser observations, and web results through a source interface; keep local retrieval local.
 - Improve retrieval incrementally: lexical baseline first, optional local embeddings second, semantic/entity/project links only after measured need.
 - Add research tasks for compare, investigate, monitor, and brief, with repeatable source-grounded evaluation sets.
