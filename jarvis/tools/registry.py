@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -83,22 +84,81 @@ class ToolRegistry:
             details["actor"] = context.actor
         if context.call_id:
             details["call_id"] = context.call_id
-        if tool.approval_required and not approve(tool, arguments):
-            context.store.add_event(context.mission_id, "tool_denied", details)
-            return {"status": "denied", "message": "The user declined this action."}
+        authorization_details: dict[str, Any] = {}
+        if tool.approval_required:
+            arguments_sha256 = _arguments_sha256(arguments)
+            authorization_details = {
+                "sensitivity": tool.sensitivity,
+                "arguments_sha256": arguments_sha256,
+            }
+            request_event_id = context.store.add_event(
+                context.mission_id,
+                "tool_approval_requested",
+                {**details, **authorization_details},
+            )
+            approved = approve(tool, arguments)
+            try:
+                approved_arguments_sha256 = _arguments_sha256(arguments)
+            except (TypeError, ValueError, RecursionError):
+                approved_arguments_sha256 = None
+            if approved_arguments_sha256 != arguments_sha256:
+                context.store.add_event(
+                    context.mission_id,
+                    "tool_approval_invalidated",
+                    {
+                        **details,
+                        **authorization_details,
+                        "request_event_id": request_event_id,
+                        "reason": "arguments_changed_during_approval",
+                    },
+                )
+                raise ToolError("Tool arguments changed during approval; refusing to execute the unreviewed action.")
+            decision_event_id = context.store.add_event(
+                context.mission_id,
+                "tool_approval_decided",
+                {
+                    **details,
+                    **authorization_details,
+                    "request_event_id": request_event_id,
+                    "decision": "approved" if approved else "denied",
+                },
+            )
+            authorization_details["approval_event_id"] = decision_event_id
+            if not approved:
+                context.store.add_event(
+                    context.mission_id,
+                    "tool_denied",
+                    {**details, **authorization_details},
+                )
+                return {"status": "denied", "message": "The user declined this action."}
+            context.store.add_event(
+                context.mission_id,
+                "tool_effect_started",
+                {**details, **authorization_details},
+            )
         try:
             result = tool.execute(arguments, context)
         except Exception as exc:
             context.store.add_event(
                 context.mission_id,
                 "tool_error",
-                {**details, "error": str(exc)[:500]},
+                {
+                    **details,
+                    **authorization_details,
+                    **({"effect_state": "uncertain"} if tool.approval_required else {}),
+                    "error": str(exc)[:500],
+                },
             )
             raise
         context.last_event_id = context.store.add_event(
             context.mission_id,
             "tool_completed",
-            {**details, "result_type": type(result).__name__},
+            {
+                **details,
+                **authorization_details,
+                "result_type": type(result).__name__,
+                **({"effect_state": "completed"} if tool.approval_required else {}),
+            },
         )
         return result
 
@@ -111,6 +171,17 @@ class ToolRegistry:
 
 def tool_message(result: Any) -> str:
     return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
+
+def _arguments_sha256(arguments: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        arguments,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def _validate_arguments(schema: dict[str, Any], value: dict[str, Any]) -> None:
