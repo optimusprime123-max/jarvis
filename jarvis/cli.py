@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import sys
@@ -12,6 +13,7 @@ from urllib.parse import urlparse
 from jarvis.agent import MissionRunner, MissionResult
 from jarvis.config import ConfigError, Settings, initialize_config, load_settings, save_allowed_roots
 from jarvis.models import ModelError, provider_names
+from jarvis.memory import search_user_memories
 from jarvis.privacy import PrivacyError
 from jarvis.storage import MissionRunBusyError, StateStore
 from jarvis.tools.registry import Tool
@@ -65,6 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--share-files", action="store_true", help="Allow local-file tools in this online mission; requires a separate flag")
     run.add_argument("--share-desktop", action="store_true", help="Allow desktop-state and desktop-action tools in this online mission")
     run.add_argument("--allow-web", action="store_true", help="Allow this mission to send minimized search queries and public HTTPS URLs to web hosts")
+    run.add_argument("--use-memory", action="store_true", help="Allow a local mission to retrieve user-approved saved memories")
+    run.add_argument("--share-memory", action="store_true", help="Allow selected saved memories to enter an online model mission")
     run.set_defaults(handler=_run)
 
     missions = sub.add_parser("missions", help="List saved local missions")
@@ -83,6 +87,32 @@ def build_parser() -> argparse.ArgumentParser:
     mission_delete.add_argument("mission_id")
     mission_delete.set_defaults(handler=_mission_delete)
 
+    memory = sub.add_parser("memory", help="Manage user-approved cross-mission memories")
+    memory_actions = memory.add_subparsers(dest="memory_action", required=True)
+    memory_list = memory_actions.add_parser("list", help="List saved memory titles and tags")
+    memory_list.add_argument("--limit", type=int, default=50)
+    memory_list.set_defaults(handler=_memory_list)
+    memory_search = memory_actions.add_parser("search", help="Search saved memories locally")
+    memory_search.add_argument("query", nargs="+")
+    memory_search.add_argument("--limit", type=int, default=5)
+    memory_search.set_defaults(handler=_memory_search)
+    memory_show = memory_actions.add_parser("show", help="Read one saved memory")
+    memory_show.add_argument("memory_id", type=int)
+    memory_show.set_defaults(handler=_memory_show)
+    memory_add = memory_actions.add_parser("add", help="Add a memory using a hidden terminal prompt")
+    memory_add.add_argument("title")
+    memory_add.add_argument("--tag", dest="tags", action="append", default=[])
+    memory_add.set_defaults(handler=_memory_add)
+    memory_replace = memory_actions.add_parser("replace", help="Replace a saved memory using a hidden terminal prompt")
+    memory_replace.add_argument("memory_id", type=int)
+    memory_replace.add_argument("title")
+    memory_replace.add_argument("--tag", dest="tags", action="append", default=[])
+    memory_replace.set_defaults(handler=_memory_replace)
+    memory_delete = memory_actions.add_parser("delete", help="Delete a saved memory")
+    memory_delete.add_argument("memory_id", type=int)
+    memory_delete.add_argument("--yes", action="store_true", help="Confirm deletion without an interactive prompt")
+    memory_delete.set_defaults(handler=_memory_delete)
+
     scheduler = sub.add_parser("scheduler", help="Inspect and dispatch scheduled local mission continuations")
     schedule_actions = scheduler.add_subparsers(dest="scheduler_action", required=True)
     schedule_list = schedule_actions.add_parser("list", help="List scheduled mission continuations")
@@ -92,6 +122,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_due.add_argument("--limit", type=int, default=10)
     run_due.add_argument("--approve-cloud", action="store_true", help="Explicitly approve online mission context for this dispatch")
     run_due.add_argument("--allow-web", action="store_true", help="Explicitly allow public web research for this dispatch")
+    run_due.add_argument("--use-memory", action="store_true", help="Allow local missions in this dispatch to retrieve saved memories")
+    run_due.add_argument("--share-memory", action="store_true", help="Allow online missions in this dispatch to use saved memories")
     run_due.set_defaults(handler=_scheduler_run_due)
     schedule_cancel = schedule_actions.add_parser("cancel", help="Cancel one pending continuation")
     schedule_cancel.add_argument("schedule_id")
@@ -102,6 +134,8 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("instruction", nargs="*")
     resume.add_argument("--approve-cloud", action="store_true", help="Approve sending this continuation and mission context to an online provider")
     resume.add_argument("--allow-web", action="store_true", help="Allow this continuation to send search queries and public HTTPS URLs to web hosts")
+    resume.add_argument("--use-memory", action="store_true", help="Allow a local continuation to retrieve user-approved saved memories")
+    resume.add_argument("--share-memory", action="store_true", help="Allow selected saved memories to enter an online model continuation")
     resume.set_defaults(handler=_resume)
     return parser
 
@@ -292,12 +326,122 @@ def _files_clear_index(args: argparse.Namespace) -> int:
     return 0
 
 
+def _memory_list(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    with StateStore(settings.database_path) as store:
+        memories = store.list_user_memories(args.limit)
+    print(json.dumps([
+        {
+            "memory_id": item["id"],
+            "title": item["title"],
+            "tags": item["tags"],
+            "updated_at": item["updated_at"],
+            "revision": item["revision"],
+        }
+        for item in memories
+    ], ensure_ascii=False, indent=2))
+    return 0
+
+
+def _memory_search(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    with StateStore(settings.database_path) as store:
+        memories = search_user_memories(store, " ".join(args.query), args.limit)
+    print(json.dumps(memories, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _memory_show(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    with StateStore(settings.database_path) as store:
+        memory = store.get_user_memory(args.memory_id)
+    if memory is None:
+        raise ValueError(f"Memory {args.memory_id} was not found.")
+    print(json.dumps(memory, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _memory_add(args: argparse.Namespace) -> int:
+    if not sys.stdin.isatty():
+        raise ValueError("Adding memory requires an interactive terminal so its text is not echoed or passed as a command argument.")
+    try:
+        content = getpass.getpass("Memory text (hidden): ")
+    except EOFError as exc:
+        raise ValueError("Memory input ended; nothing was saved.") from exc
+    settings = _settings(args)
+    with StateStore(settings.database_path) as store:
+        memory_id = store.add_user_memory(args.title, content, args.tags)
+    print(f"Saved memory {memory_id}: {args.title.strip()}")
+    return 0
+
+
+def _memory_replace(args: argparse.Namespace) -> int:
+    if not sys.stdin.isatty():
+        raise ValueError("Replacing memory requires an interactive terminal so its text is not echoed or passed as a command argument.")
+    settings = _settings(args)
+    with StateStore(settings.database_path) as store:
+        current = store.get_user_memory(args.memory_id)
+        if current is None:
+            raise ValueError(f"Memory {args.memory_id} was not found.")
+        try:
+            content = getpass.getpass("Replacement memory text (hidden): ")
+        except EOFError as exc:
+            raise ValueError("Memory input ended; nothing was changed.") from exc
+        try:
+            answer = input(f"Replace memory {args.memory_id} ({current['title']!r}) with this hidden text? [y/N] ").strip().casefold()
+        except EOFError:
+            answer = ""
+        if answer not in {"y", "yes"}:
+            print("Memory was kept.")
+            return 0
+        replaced = store.replace_user_memory(
+            args.memory_id, args.title, content, args.tags, expected_revision=current["revision"]
+        )
+    if not replaced:
+        raise ValueError("The memory changed during replacement; read it again and retry.")
+    print(f"Replaced memory {args.memory_id}: {args.title.strip()}")
+    return 0
+
+
+def _memory_delete(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    with StateStore(settings.database_path) as store:
+        memory = store.get_user_memory(args.memory_id)
+        if memory is None:
+            raise ValueError(f"Memory {args.memory_id} was not found.")
+        if not args.yes:
+            if not sys.stdin.isatty():
+                raise ValueError("Memory deletion needs an interactive confirmation or the explicit --yes flag.")
+            try:
+                answer = input(f"Delete memory {args.memory_id} ({memory['title']!r})? [y/N] ").strip().casefold()
+            except EOFError:
+                answer = ""
+            if answer not in {"y", "yes"}:
+                print("Memory was kept.")
+                return 0
+            deleted = store.delete_user_memory(args.memory_id, expected_revision=memory["revision"])
+            if not deleted:
+                raise ValueError("The memory changed during deletion; read it again and retry.")
+    print(f"Deleted memory {args.memory_id}.")
+    return 0
+
+
+def _validate_memory_flags(args: argparse.Namespace, locality: str) -> None:
+    if args.use_memory and args.share_memory:
+        raise PrivacyError("Choose --use-memory for a local profile or --share-memory for an online profile, not both.")
+    if args.use_memory and locality != "local":
+        raise PrivacyError("--use-memory is for local model profiles; use --share-memory to send selected memories to an online profile.")
+    if args.share_memory and locality != "online":
+        raise PrivacyError("--share-memory applies only to an online model profile.")
+
+
 def _run(args: argparse.Namespace) -> int:
     settings = _settings(args)
     provider_name = args.provider or settings.default_provider
     provider_settings = settings.providers.get(provider_name)
     if provider_settings is None:
         raise ValueError(f"Provider {provider_name!r} is not configured. Choose one of: {', '.join(settings.providers)}")
+    _validate_memory_flags(args, provider_settings.locality)
     if args.model:
         provider_settings = replace(provider_settings, model=args.model)
     if not provider_settings.model and provider_settings.adapter != "opencode":
@@ -311,6 +455,10 @@ def _run(args: argparse.Namespace) -> int:
             print("Local file search/read tools are enabled for this online mission.")
         if args.share_desktop:
             print("Desktop state and control tools are enabled for this online mission.")
+        if args.share_memory:
+            print("Selected user-approved memories may be sent to this online provider.")
+    elif args.use_memory:
+        print("User-approved cross-mission memory tools are enabled for this local mission.")
     if args.allow_web:
         print("Web research enabled: minimized queries and requested public HTTPS URLs go to public web hosts; web tools do not send local files or desktop state.")
 
@@ -322,6 +470,8 @@ def _run(args: argparse.Namespace) -> int:
             share_files=args.share_files,
             share_desktop=args.share_desktop,
             allow_web=args.allow_web,
+            use_memory=args.use_memory,
+            share_memory=args.share_memory,
         )
     _print_result(result)
     return 0 if result.status == "completed" else 1
@@ -410,8 +560,14 @@ def _scheduler_list(args: argparse.Namespace) -> int:
 def _scheduler_run_due(args: argparse.Namespace) -> int:
     settings = _settings(args)
     processed = 0
+    if args.use_memory and args.share_memory:
+        raise PrivacyError("Choose --use-memory for local profiles or --share-memory for online profiles, not both.")
     if args.allow_web:
         print("Web research enabled for this dispatch: minimized queries and requested public HTTPS URLs may be sent to public web hosts.")
+    if args.use_memory:
+        print("Local scheduled missions may retrieve user-approved memory during this dispatch.")
+    if args.share_memory:
+        print("Selected user-approved memories may be sent to online providers during this dispatch.")
     with StateStore(settings.database_path) as store:
         due_schedules = store.list_due_mission_schedules(limit=args.limit)
         if not due_schedules:
@@ -426,6 +582,11 @@ def _scheduler_run_due(args: argparse.Namespace) -> int:
             provider_settings = settings.providers.get(provider_name)
             if not provider_settings:
                 print(f"{item['id']}: provider {provider_name!r} is not configured; leaving pending.")
+                continue
+            try:
+                _validate_memory_flags(args, provider_settings.locality)
+            except PrivacyError as exc:
+                print(f"{item['id']}: {exc}; leaving pending.")
                 continue
             saved_locality = str(mission["privacy"].get("locality", provider_settings.locality))
             if saved_locality != provider_settings.locality:
@@ -444,6 +605,8 @@ def _scheduler_run_due(args: argparse.Namespace) -> int:
                     print("This mission's saved grant also allows local file results to be sent to the provider.")
                 if mission["privacy"].get("desktop_approved_for_cloud"):
                     print("This mission's saved grant also allows desktop UI details and screenshots to be sent to the provider.")
+                if args.share_memory:
+                    print("Selected user-approved memories may be sent to the provider for this continuation.")
                 if not sys.stdin.isatty():
                     print(f"{item['id']}: no interactive approval channel is available; leaving pending.")
                     continue
@@ -468,6 +631,8 @@ def _scheduler_run_due(args: argparse.Namespace) -> int:
                     schedule_id=schedule["id"],
                     schedule_claim_token=schedule["claim_token"],
                     allow_web=args.allow_web,
+                    use_memory=args.use_memory,
+                    share_memory=args.share_memory,
                 )
                 store.finish_mission_schedule(schedule["id"], result.status)
                 _print_result(result)
@@ -502,6 +667,7 @@ def _resume(args: argparse.Namespace) -> int:
         provider_settings = settings.providers.get(provider_name)
         if not provider_settings:
             raise ValueError(f"Provider {provider_name!r} used by this mission is no longer configured.")
+        _validate_memory_flags(args, provider_settings.locality)
         if provider_settings.locality == "online" and not args.approve_cloud:
             raise PrivacyError("Resuming this mission sends its prior context and continuation to an online provider. Rerun with --approve-cloud.")
         if provider_settings.locality == "online":
@@ -509,21 +675,31 @@ def _resume(args: argparse.Namespace) -> int:
             print(f"Online-profile approval active: this mission context may be relayed by {provider_name} (endpoint: {host}).")
         if args.allow_web:
             print("Web research enabled: minimized queries and requested public HTTPS URLs go to public web hosts; web tools do not send local files or desktop state.")
+        if args.share_memory:
+            print("Selected user-approved memories may be sent to this online provider.")
+        elif args.use_memory:
+            print("User-approved cross-mission memory tools are enabled for this local continuation.")
         runner = MissionRunner(settings, store, provider_name, provider_settings, _approval_prompt)
         result = runner.resume(
             args.mission_id,
             " ".join(args.instruction).strip() or None,
             approve_cloud_prompt=args.approve_cloud,
             allow_web=args.allow_web,
+            use_memory=args.use_memory,
+            share_memory=args.share_memory,
         )
     _print_result(result)
     return 0 if result.status == "completed" else 1
 
 
 def _approval_prompt(tool: Tool, arguments: dict[str, Any]) -> bool:
-    print("\nJarvis requests approval for a computer-changing action:")
+    print("\nJarvis requests approval for an action:")
     print(f"  Tool: {tool.name}")
-    print("  Arguments: " + json.dumps(arguments, ensure_ascii=False, indent=2)[:5000])
+    preview = json.dumps(arguments, ensure_ascii=False, indent=2)
+    preview_limit = 32_000 if tool.name.startswith("memory.") else 5_000
+    print("  Arguments: " + preview[:preview_limit])
+    if len(preview) > preview_limit:
+        print("  [approval details truncated]")
     if not sys.stdin.isatty():
         print("  Denied: no interactive approval channel is available.")
         return False

@@ -7,6 +7,7 @@ from jarvis.tools.files import install_file_tools
 from jarvis.tools.skills import install_skill_tools
 from jarvis.tools.missions import install_mission_tools
 from jarvis.tools.research import install_research_tools
+from jarvis.tools.memory import install_memory_tools
 from jarvis.tools.registry import Tool, ToolContext, ToolError, ToolRegistry
 from jarvis.tools.system import install_system_tools
 from jarvis.config import ProviderSettings
@@ -24,6 +25,7 @@ def install_builtin_tools(
     install_desktop_tools(registry)
     install_browser_tools(registry)
     install_research_tools(registry)
+    install_memory_tools(registry)
     install_system_tools(registry)
     if provider_settings:
         profiles = dict(provider_profiles or {})

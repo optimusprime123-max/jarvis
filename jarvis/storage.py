@@ -17,9 +17,21 @@ from typing import Any
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 MAX_RESEARCH_SOURCES_PER_MISSION = 100
 MAX_RESEARCH_SOURCE_TEXT_CHARS = 32_000
+MAX_USER_MEMORIES = 500
+MAX_USER_MEMORY_CONTENT_CHARS = 4_000
+MAX_USER_MEMORY_TAGS = 8
+_USER_MEMORY_SECRET_RE = re.compile(
+    r"(?i)(-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    r"\b(?:api[_ -]?key|access[_ -]?token|auth(?:orization)?|credential|client[_ -]?secret|cookie|"
+    r"password|passwd|secret|session|token|private[_ -]?key|refresh[_ -]?token|"
+    r"(?:one[_ -]?time|verification|security)[_ -]?code|otp)\s*['\"]?\s*[:=]\s*['\"]?[^\s,;]+|"
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|"
+    r"AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b|"
+    r"\bBearer\s+[A-Za-z0-9._~+/-]{16,})"
+)
 
 
 class StorageError(RuntimeError):
@@ -201,6 +213,15 @@ class StateStore:
                 );
                 CREATE INDEX IF NOT EXISTS research_sources_mission_idx
                     ON research_sources(mission_id, id);
+                CREATE TABLE IF NOT EXISTS user_memories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
+                    payload BLOB NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS user_memories_updated_idx
+                    ON user_memories(updated_at DESC, id DESC);
                 CREATE TABLE IF NOT EXISTS mission_schedules (
                     id TEXT PRIMARY KEY,
                     mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
@@ -329,6 +350,9 @@ class StateStore:
             if current_version < 8:
                 # v8 adds an encrypted, mission-scoped ledger for fetched web evidence.
                 self._db.execute("PRAGMA user_version = 8")
+            if current_version < 9:
+                # v9 adds a bounded local store for explicitly approved cross-mission memory.
+                self._db.execute("PRAGMA user_version = 9")
 
     def create_mission(
         self,
@@ -347,7 +371,7 @@ class StateStore:
                     mission_id,
                     self._cipher.protect(goal.encode("utf-8")),
                     provider,
-                    self._cipher.protect(_json_bytes(messages)),
+                    self._cipher.protect(_json_bytes(_messages_for_storage(messages))),
                     json.dumps(privacy, separators=(",", ":")),
                     now,
                     now,
@@ -425,12 +449,12 @@ class StateStore:
             if status:
                 self._db.execute(
                     "UPDATE missions SET messages=?, status=?, updated_at=? WHERE id=?",
-                    (self._cipher.protect(_json_bytes(messages)), status, now, mission_id),
+                    (self._cipher.protect(_json_bytes(_messages_for_storage(messages))), status, now, mission_id),
                 )
             else:
                 self._db.execute(
                     "UPDATE missions SET messages=?, updated_at=? WHERE id=?",
-                    (self._cipher.protect(_json_bytes(messages)), now, mission_id),
+                    (self._cipher.protect(_json_bytes(_messages_for_storage(messages))), now, mission_id),
                 )
 
     def schedule_mission_resume(
@@ -582,6 +606,8 @@ class StateStore:
         messages: list[dict[str, Any]],
         provider_name: str = "saved_profile",
         web_access_approved: bool = False,
+        memory_access_approved: bool = False,
+        memory_shared_for_cloud: bool = False,
     ) -> None:
         now = _utc_now()
         with self._lock, self._db:
@@ -598,7 +624,7 @@ class StateStore:
                 raise StorageError("This mission is already running; the scheduled continuation was not delivered.")
             self._db.execute(
                 "UPDATE missions SET messages=?, status='running', updated_at=? WHERE id=?",
-                (self._cipher.protect(_json_bytes(messages)), now, mission_id),
+                (self._cipher.protect(_json_bytes(_messages_for_storage(messages))), now, mission_id),
             )
             self._db.execute(
                 "UPDATE mission_schedules SET status='delivered', claim_token=NULL, lease_until=NULL, "
@@ -627,6 +653,8 @@ class StateStore:
                         "scheduled": True,
                         "provider": provider_name,
                         "web_access_approved": web_access_approved,
+                        "memory_access_approved": memory_access_approved,
+                        "memory_shared_for_cloud": memory_shared_for_cloud,
                     })),
                 ),
             )
@@ -1049,7 +1077,7 @@ class StateStore:
             tool_message["content"] += f"\nJarvis evidence event ID: {evidence_id}. Cite this ID only if the result verifies the step."
             mission_cursor = self._db.execute(
                 "UPDATE missions SET messages=?, updated_at=? WHERE id=?",
-                (self._cipher.protect(_json_bytes(messages)), now, mission_id),
+                (self._cipher.protect(_json_bytes(_messages_for_storage(messages))), now, mission_id),
             )
             if mission_cursor.rowcount == 0:
                 raise StorageError(f"Mission {mission_id!r} was not found.")
@@ -1241,6 +1269,109 @@ class StateStore:
             "source_id": source_id,
             "retrieved_at": str(row["retrieved_at"]),
             "content_sha256": str(row["content_sha256"]),
+        }
+
+    def add_user_memory(self, title: str, content: str, tags: list[str] | tuple[str, ...] = ()) -> int:
+        payload = _validated_user_memory_payload(title, content, tags)
+        now = _utc_now()
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            count = int(self._db.execute("SELECT COUNT(*) FROM user_memories").fetchone()[0])
+            if count >= MAX_USER_MEMORIES:
+                raise StorageError(f"Jarvis can store at most {MAX_USER_MEMORIES} approved memories.")
+            cursor = self._db.execute(
+                "INSERT INTO user_memories(created_at, updated_at, payload) VALUES (?, ?, ?)",
+                (now, now, self._cipher.protect(_json_bytes(payload))),
+            )
+        return int(cursor.lastrowid)
+
+    def list_user_memories(self, limit: int = 50) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError("Memory list limit must be an integer.")
+        bounded_limit = max(1, min(limit, MAX_USER_MEMORIES))
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, created_at, updated_at, revision, payload FROM user_memories "
+                "ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (bounded_limit,),
+            ).fetchall()
+        return [self._decode_user_memory_row(row) for row in rows]
+
+    def get_user_memory(self, memory_id: int) -> dict[str, Any] | None:
+        if isinstance(memory_id, bool) or not isinstance(memory_id, int) or memory_id < 1:
+            raise ValueError("Memory ID must be a positive integer.")
+        with self._lock:
+            row = self._db.execute(
+                "SELECT id, created_at, updated_at, revision, payload FROM user_memories WHERE id=?",
+                (memory_id,),
+            ).fetchone()
+        return self._decode_user_memory_row(row) if row is not None else None
+
+    def replace_user_memory(
+        self,
+        memory_id: int,
+        title: str,
+        content: str,
+        tags: list[str] | tuple[str, ...] = (),
+        expected_revision: int | None = None,
+    ) -> bool:
+        if isinstance(memory_id, bool) or not isinstance(memory_id, int) or memory_id < 1:
+            raise ValueError("Memory ID must be a positive integer.")
+        if expected_revision is not None and (
+            isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 1
+        ):
+            raise ValueError("Expected memory revision must be a positive integer.")
+        payload = _validated_user_memory_payload(title, content, tags)
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if expected_revision is None:
+                cursor = self._db.execute(
+                    "UPDATE user_memories SET updated_at=?, revision=revision+1, payload=? WHERE id=?",
+                    (_utc_now(), self._cipher.protect(_json_bytes(payload)), memory_id),
+                )
+            else:
+                cursor = self._db.execute(
+                    "UPDATE user_memories SET updated_at=?, revision=revision+1, payload=? WHERE id=? AND revision=?",
+                    (_utc_now(), self._cipher.protect(_json_bytes(payload)), memory_id, expected_revision),
+                )
+        return cursor.rowcount == 1
+
+    def delete_user_memory(self, memory_id: int, expected_revision: int | None = None) -> bool:
+        if isinstance(memory_id, bool) or not isinstance(memory_id, int) or memory_id < 1:
+            raise ValueError("Memory ID must be a positive integer.")
+        if expected_revision is not None and (
+            isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 1
+        ):
+            raise ValueError("Expected memory revision must be a positive integer.")
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if expected_revision is None:
+                cursor = self._db.execute("DELETE FROM user_memories WHERE id=?", (memory_id,))
+            else:
+                cursor = self._db.execute(
+                    "DELETE FROM user_memories WHERE id=? AND revision=?", (memory_id, expected_revision)
+                )
+        self._checkpoint_wal()
+        return cursor.rowcount == 1
+
+    def _decode_user_memory_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            payload = json.loads(self._cipher.unprotect(row["payload"]).decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError, StorageError) as exc:
+            raise StorageError("A saved user memory is unreadable or malformed.") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("title"), str) or not isinstance(payload.get("content"), str):
+            raise StorageError("A saved user memory is malformed.")
+        tags = payload.get("tags", [])
+        if not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
+            raise StorageError("A saved user memory has malformed tags.")
+        return {
+            "id": int(row["id"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "revision": int(row["revision"]),
+            "title": payload["title"],
+            "content": payload["content"],
+            "tags": tags,
         }
 
     def reserve_mission_model_call(
@@ -1817,6 +1948,33 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _validated_user_memory_payload(
+    title: str,
+    content: str,
+    tags: list[str] | tuple[str, ...],
+) -> dict[str, Any]:
+    if not isinstance(title, str) or not title.strip() or len(title.strip()) > 160:
+        raise ValueError("A memory title must contain 1 to 160 characters.")
+    if not isinstance(content, str) or not content.strip() or len(content.strip()) > MAX_USER_MEMORY_CONTENT_CHARS:
+        raise ValueError(f"Memory text must contain 1 to {MAX_USER_MEMORY_CONTENT_CHARS} characters.")
+    if not isinstance(tags, (list, tuple)) or len(tags) > MAX_USER_MEMORY_TAGS:
+        raise ValueError(f"A memory can have at most {MAX_USER_MEMORY_TAGS} tags.")
+    normalized_tags: list[str] = []
+    seen: set[str] = set()
+    for tag in tags:
+        if not isinstance(tag, str) or not tag.strip() or len(tag.strip()) > 40:
+            raise ValueError("Memory tags must contain 1 to 40 characters.")
+        clean_tag = tag.strip()
+        if clean_tag.casefold() not in seen:
+            seen.add(clean_tag.casefold())
+            normalized_tags.append(clean_tag)
+    clean_title = title.strip()
+    clean_content = content.strip()
+    if _USER_MEMORY_SECRET_RE.search("\n".join([clean_title, clean_content, *normalized_tags])):
+        raise ValueError("Jarvis will not save text that looks like a credential, private key, or authentication code.")
+    return {"title": clean_title, "content": clean_content, "tags": normalized_tags}
+
+
 def _parse_schedule_time(value: str) -> datetime:
     if not isinstance(value, str):
         raise ValueError("Schedule timestamps must be ISO 8601 text with a timezone.")
@@ -1865,6 +2023,109 @@ def _validate_acyclic_plan(steps: list[dict[str, Any]]) -> None:
 
 def _json_bytes(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _messages_for_storage(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Redact saved-memory payloads while keeping resumable tool-call structure."""
+    memory_calls: dict[str, str] = {}
+    for message in messages:
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls", []) or []:
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function", {})
+            if isinstance(function, dict) and str(function.get("name", "")).startswith("memory."):
+                call_id = str(call.get("id", ""))
+                if call_id:
+                    memory_calls[call_id] = str(function["name"])
+    has_memory_messages = bool(memory_calls) or any(
+        message.get("role") == "tool" and str(message.get("name", "")).startswith("memory.")
+        for message in messages
+    )
+    if not has_memory_messages:
+        return messages
+
+    persisted: list[dict[str, Any]] = []
+    for message in messages:
+        calls = message.get("tool_calls")
+        if message.get("role") == "tool" and (
+            str(message.get("tool_call_id", "")) in memory_calls
+            or str(message.get("name", "")).startswith("memory.")
+        ):
+            saved_message = dict(message)
+            tool_name = str(message.get("name", "")) or memory_calls.get(str(message.get("tool_call_id", "")), "")
+            saved_message["content"] = _redacted_memory_tool_result(tool_name, str(message.get("content", "")))
+            persisted.append(saved_message)
+            continue
+        if message.get("role") != "assistant" or not isinstance(calls, list):
+            persisted.append(message)
+            continue
+        redacted_calls = []
+        changed = False
+        for call in calls:
+            if not isinstance(call, dict):
+                redacted_calls.append(call)
+                continue
+            function = call.get("function", {})
+            if not isinstance(function, dict) or not str(function.get("name", "")).startswith("memory."):
+                redacted_calls.append(call)
+                continue
+            safe_call = dict(call)
+            safe_function = dict(function)
+            safe_function["arguments"] = _redacted_memory_arguments(function.get("arguments"))
+            safe_call["function"] = safe_function
+            redacted_calls.append(safe_call)
+            changed = True
+        if not changed:
+            persisted.append(message)
+            continue
+        saved_message = dict(message)
+        saved_message["tool_calls"] = redacted_calls
+        persisted.append(saved_message)
+    return persisted
+
+
+def _redacted_memory_arguments(raw_arguments: Any) -> str:
+    try:
+        arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
+    except json.JSONDecodeError:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        arguments = {}
+    redacted: dict[str, Any] = {}
+    for key, value in arguments.items():
+        if key in {"memory_id", "expected_revision", "limit"} and isinstance(value, int) and not isinstance(value, bool):
+            redacted[key] = value
+        elif key == "tags" and isinstance(value, list):
+            redacted[key] = []
+        elif isinstance(value, str):
+            redacted[key] = "[redacted]"
+    return json.dumps(redacted, ensure_ascii=False, separators=(",", ":"))
+
+
+def _redacted_memory_tool_result(tool_name: str, raw_result: str) -> str:
+    if tool_name not in {"memory.remember", "memory.replace", "memory.forget"}:
+        return json.dumps({
+            "status": "omitted",
+            "message": "Retrieved memory text is not retained; repeat the lookup with a fresh memory grant.",
+        }, ensure_ascii=False, separators=(",", ":"))
+    try:
+        result = json.loads(raw_result)
+    except json.JSONDecodeError:
+        result = {}
+    if not isinstance(result, dict):
+        result = {}
+    status = result.get("status")
+    if status not in {"saved", "updated", "deleted", "denied", "conflict", "not_found"}:
+        status = "failed"
+    memory_id = result.get("memory_id")
+    if isinstance(memory_id, bool) or not isinstance(memory_id, int) or memory_id < 1:
+        memory_id = None
+    redacted = {"status": status, "message": "Memory text and arguments are omitted from mission history."}
+    if memory_id is not None:
+        redacted["memory_id"] = memory_id
+    return json.dumps(redacted, ensure_ascii=False, separators=(",", ":"))
 
 
 def _normalized_index_path(path: Path) -> str:
