@@ -213,6 +213,7 @@ def _doctor(args: argparse.Namespace) -> int:
     print(f"Data:   {settings.data_dir}")
     print(f"Granted file roots: {len(settings.allowed_roots)}")
     print(f"Available built-in adapters: {', '.join(provider_names())}")
+    print(f"Web search: {settings.search_adapter}; endpoint={settings.search_base_url or '(built-in default)'}")
     for name, provider in settings.providers.items():
         key_ready = not provider.api_key_env or bool(os.environ.get(provider.api_key_env))
         model_ready = bool(provider.model) or provider.adapter == "opencode"

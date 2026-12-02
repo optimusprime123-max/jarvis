@@ -11,6 +11,7 @@ from jarvis.context import ContextBudgetError, ContextWindowManager
 from jarvis.models import ModelError, ModelRequest, create_provider
 from jarvis.models.base import ModelProvider, complete_provider, provider_capabilities, validate_provider_request
 from jarvis.privacy import MissionPrivacy
+from jarvis.research import create_search_backend
 from jarvis.storage import ModelBudgetExceeded, StateStore
 from jarvis.tools import install_builtin_tools
 from jarvis.tools.registry import Tool, ToolContext, ToolRegistry, tool_message
@@ -58,6 +59,7 @@ class MissionRunner:
                 provider_settings,
                 self.settings.providers,
                 self.provider_name,
+                create_search_backend(self.settings.search_adapter, self.settings.search_base_url),
             )
         self.provider = provider or create_provider(provider_settings)
 

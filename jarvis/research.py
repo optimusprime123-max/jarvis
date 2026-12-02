@@ -4,6 +4,7 @@ import codecs
 import hashlib
 import http.client
 import ipaddress
+import json
 import re
 import socket
 import ssl
@@ -11,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Protocol
-from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 
 SEARCH_ENDPOINT = "https://html.duckduckgo.com/html/"
@@ -194,13 +195,7 @@ class DuckDuckGoHTMLBackend:
     name = "duckduckgo-html"
 
     def search(self, query: str, limit: int) -> list[SearchResult]:
-        clean_query = query.strip()
-        if not clean_query or len(clean_query) > MAX_QUERY_CHARS:
-            raise ResearchError(f"Search queries must contain 1 to {MAX_QUERY_CHARS} characters.")
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 8:
-            raise ResearchError("Search result limit must be an integer from 1 to 8.")
-        if any(ord(character) < 32 for character in clean_query):
-            raise ResearchError("Search query contains unsupported control characters.")
+        clean_query = _validate_search_request(query, limit)
         search_url = SEARCH_ENDPOINT + "?" + urlencode({"q": clean_query})
         body, media_type, _final_url, _content_type = _get_public_https(
             search_url, max_bytes=MAX_SEARCH_RESPONSE_BYTES, allowed_types={"text/html"}
@@ -229,6 +224,177 @@ class DuckDuckGoHTMLBackend:
             if len(results) >= limit:
                 break
         return results
+
+
+class SearXNGJSONBackend:
+    """JSON adapter for an explicitly configured SearXNG instance."""
+
+    name = "searxng-json"
+
+    def __init__(self, base_url: str):
+        self.base_url = normalize_searxng_base_url(base_url)
+
+    def search(self, query: str, limit: int) -> list[SearchResult]:
+        clean_query = _validate_search_request(query, limit)
+        body = _get_searxng_json(self.base_url, clean_query)
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ResearchError("The configured SearXNG instance returned invalid JSON.") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            raise ResearchError("The configured SearXNG response has no results list.")
+
+        results: list[SearchResult] = []
+        seen: set[str] = set()
+        for item in payload["results"][:100]:
+            if not isinstance(item, dict):
+                continue
+            raw_url = item.get("url")
+            raw_title = item.get("title")
+            raw_snippet = item.get("content", item.get("snippet", ""))
+            if not isinstance(raw_url, str) or not isinstance(raw_title, str):
+                continue
+            try:
+                url = normalize_public_https_url(raw_url)
+            except ResearchError:
+                continue
+            title = _clean_text(raw_title, 300)
+            snippet = _clean_text(raw_snippet, 700) if isinstance(raw_snippet, str) else ""
+            if not title or url in seen:
+                continue
+            seen.add(url)
+            results.append(SearchResult(title=title, url=url, snippet=snippet))
+            if len(results) >= limit:
+                break
+        return results
+
+
+def create_search_backend(adapter: str, base_url: str = "") -> SearchBackend:
+    normalized_adapter = adapter.strip().casefold()
+    if normalized_adapter == "duckduckgo-html":
+        if base_url.strip():
+            raise ResearchError("DuckDuckGo search does not accept a configured base URL.")
+        return DuckDuckGoHTMLBackend()
+    if normalized_adapter == "searxng-json":
+        return SearXNGJSONBackend(base_url)
+    raise ResearchError("The configured search adapter is not supported.")
+
+
+def normalize_searxng_base_url(base_url: str) -> str:
+    if not isinstance(base_url, str) or not base_url.strip() or len(base_url) > 4096:
+        raise ResearchError("The SearXNG base URL must contain 1 to 4096 characters.")
+    if any(ord(character) < 32 for character in base_url):
+        raise ResearchError("The SearXNG base URL contains unsupported control characters.")
+    try:
+        parts = urlsplit(base_url.strip())
+        port = parts.port
+    except ValueError as exc:
+        raise ResearchError("The SearXNG base URL is malformed.") from exc
+    if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+        raise ResearchError("The SearXNG base URL cannot contain credentials, a query, or a fragment.")
+    host = (parts.hostname or "").casefold().rstrip(".")
+    if not host:
+        raise ResearchError("The SearXNG base URL has no hostname.")
+    if parts.scheme.casefold() == "https":
+        if port not in (None, 443):
+            raise ResearchError("A remote SearXNG endpoint must use standard HTTPS port 443.")
+        normalized = normalize_public_https_url(base_url.strip())
+    elif parts.scheme.casefold() == "http":
+        if host not in {"127.0.0.1", "::1"}:
+            raise ResearchError("Plain HTTP is allowed only for an explicitly configured loopback SearXNG instance.")
+        if port is None or not 1 <= port <= 65535:
+            raise ResearchError("A loopback SearXNG URL must specify a valid port.")
+        if parts.path and any(segment in {".", ".."} for segment in unquote(parts.path).split("/")):
+            raise ResearchError("The SearXNG base URL contains an unsupported path.")
+        host_part = f"[{host}]" if ":" in host else host
+        path = quote(parts.path.rstrip("/") or "", safe="/%:@!$&'()*+,;=-._~")
+        normalized = urlunsplit(("http", f"{host_part}:{port}", path, "", ""))
+    else:
+        raise ResearchError("SearXNG must use public HTTPS or loopback HTTP.")
+    normalized_parts = urlsplit(normalized)
+    if normalized_parts.path and any(segment in {".", ".."} for segment in unquote(normalized_parts.path).split("/")):
+        raise ResearchError("The SearXNG base URL contains an unsupported path.")
+    return normalized.rstrip("/")
+
+
+def _get_searxng_json(base_url: str, query: str) -> bytes:
+    parts = urlsplit(base_url)
+    host = parts.hostname or ""
+    is_https = parts.scheme == "https"
+    port = 443 if is_https else parts.port
+    timeout = REQUEST_TIMEOUT_SECONDS
+    if is_https:
+        address = _resolve_public_ip(host, 443)
+        connection: http.client.HTTPConnection = _PinnedHTTPSConnection(host, 443, address, timeout)
+    else:
+        # The URL validator accepts only numeric loopback hosts for plain HTTP.
+        connection = http.client.HTTPConnection(host, port, timeout=timeout)
+
+    endpoint_path = (parts.path.rstrip("/") + "/search") or "/search"
+    request_path = endpoint_path + "?" + urlencode({"q": query, "format": "json"})
+    deadline = _monotonic() + REQUEST_TIMEOUT_SECONDS
+    response: http.client.HTTPResponse | None = None
+    try:
+        connection.request(
+            "GET",
+            request_path,
+            headers={
+                "Accept": "application/json",
+                "Accept-Encoding": "identity",
+                "Connection": "close",
+                "User-Agent": USER_AGENT,
+            },
+        )
+        response = connection.getresponse()
+        if response.status in _REDIRECT_STATUSES:
+            response.close()
+            raise ResearchError("The configured SearXNG endpoint redirected; redirects are not followed.")
+        if response.status < 200 or response.status >= 300:
+            response.close()
+            raise ResearchError(f"The configured SearXNG endpoint returned HTTP {response.status}.")
+        content_type = (response.getheader("Content-Type") or "").split(";", 1)[0].strip().casefold()
+        if content_type != "application/json" and not (
+            content_type.startswith("application/") and content_type.endswith("+json")
+        ):
+            response.close()
+            raise ResearchError("The configured SearXNG instance did not return JSON; JSON output may be disabled.")
+        encoding = (response.getheader("Content-Encoding") or "identity").casefold()
+        if encoding not in {"", "identity"}:
+            response.close()
+            raise ResearchError("Compressed SearXNG responses are not accepted by this bounded adapter.")
+        content_length = response.getheader("Content-Length")
+        if content_length:
+            try:
+                if int(content_length) > MAX_SEARCH_RESPONSE_BYTES:
+                    response.close()
+                    raise ResearchError("The SearXNG response exceeds the configured size limit.")
+            except ValueError:
+                pass
+        body = _read_bounded_response(response, connection, MAX_SEARCH_RESPONSE_BYTES, deadline)
+        return body
+    except ResearchError:
+        raise
+    except (OSError, ssl.SSLError, http.client.HTTPException, TimeoutError) as exc:
+        raise ResearchError("The configured SearXNG request failed due to a network or TLS error.") from exc
+    finally:
+        try:
+            if response is not None:
+                response.close()
+        finally:
+            connection.close()
+
+
+def _validate_search_request(query: str, limit: int) -> str:
+    if not isinstance(query, str):
+        raise ResearchError("Search queries must be text.")
+    clean_query = query.strip()
+    if not clean_query or len(clean_query) > MAX_QUERY_CHARS:
+        raise ResearchError(f"Search queries must contain 1 to {MAX_QUERY_CHARS} characters.")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 8:
+        raise ResearchError("Search result limit must be an integer from 1 to 8.")
+    if any(ord(character) < 32 for character in clean_query):
+        raise ResearchError("Search query contains unsupported control characters.")
+    return clean_query
 
 
 def fetch_public_page(url: str) -> FetchedPage:
@@ -348,7 +514,7 @@ def _get_public_https(
 
 def _read_bounded_response(
     response: http.client.HTTPResponse,
-    connection: _PinnedHTTPSConnection,
+    connection: http.client.HTTPConnection,
     max_bytes: int,
     deadline: float,
 ) -> bytes:

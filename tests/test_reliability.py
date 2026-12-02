@@ -1795,10 +1795,41 @@ class ConfigUpgradeTests(unittest.TestCase):
             settings = load_settings(config)
             migrated = json.loads(config.read_text(encoding="utf-8"))
 
-            self.assertEqual(migrated["config_version"], 4)
+            self.assertEqual(migrated["config_version"], CONFIG_SCHEMA_VERSION)
             self.assertEqual(settings.max_mission_model_tokens, DEFAULT_MAX_MISSION_MODEL_TOKENS)
             self.assertEqual(settings.max_mission_model_requests, DEFAULT_MAX_MISSION_MODEL_REQUESTS)
             self.assertEqual(settings.max_model_output_tokens, DEFAULT_MAX_MODEL_OUTPUT_TOKENS)
+            self.assertEqual(settings.search_adapter, "duckduckgo-html")
+
+    def test_config_v4_migrates_to_search_provider_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config = initialize_config(Path(temp) / "data")
+            raw = json.loads(config.read_text(encoding="utf-8"))
+            raw["config_version"] = 4
+            raw.pop("search", None)
+            config.write_text(json.dumps(raw), encoding="utf-8")
+
+            settings = load_settings(config)
+
+            self.assertEqual(settings.search_adapter, "duckduckgo-html")
+            self.assertEqual(settings.search_base_url, "")
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["config_version"], 5)
+
+    def test_config_accepts_loopback_searxng_and_rejects_remote_plain_http(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config = initialize_config(Path(temp) / "data")
+            raw = json.loads(config.read_text(encoding="utf-8"))
+            raw["search"] = {"adapter": "searxng-json", "base_url": "http://127.0.0.1:8888/searx"}
+            config.write_text(json.dumps(raw), encoding="utf-8")
+
+            settings = load_settings(config)
+            self.assertEqual(settings.search_adapter, "searxng-json")
+            self.assertEqual(settings.search_base_url, "http://127.0.0.1:8888/searx")
+
+            raw["search"]["base_url"] = "http://search.example:8888"
+            config.write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "loopback"):
+                load_settings(config)
 
     def test_config_rejects_invalid_model_budget_limits(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

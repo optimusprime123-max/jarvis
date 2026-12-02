@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 
-CONFIG_SCHEMA_VERSION = 4
+CONFIG_SCHEMA_VERSION = 5
 DEFAULT_CONTEXT_WINDOW_TOKENS = 32_768
 MIN_CONTEXT_WINDOW_TOKENS = 4_096
 MAX_CONTEXT_WINDOW_TOKENS = 2_000_000
@@ -69,6 +69,8 @@ class Settings:
     max_mission_model_tokens: int = DEFAULT_MAX_MISSION_MODEL_TOKENS
     max_mission_model_requests: int = DEFAULT_MAX_MISSION_MODEL_REQUESTS
     max_model_output_tokens: int = DEFAULT_MAX_MODEL_OUTPUT_TOKENS
+    search_adapter: str = "duckduckgo-html"
+    search_base_url: str = ""
 
     @property
     def config_path(self) -> Path:
@@ -116,6 +118,7 @@ def _default_document(data_dir: Path) -> dict[str, Any]:
         "max_mission_model_tokens": DEFAULT_MAX_MISSION_MODEL_TOKENS,
         "max_mission_model_requests": DEFAULT_MAX_MISSION_MODEL_REQUESTS,
         "max_model_output_tokens": DEFAULT_MAX_MODEL_OUTPUT_TOKENS,
+        "search": {"adapter": "duckduckgo-html", "base_url": ""},
         "default_provider": "local",
         "providers": {
             "local": {
@@ -283,6 +286,24 @@ def load_settings(config_path: Path | None = None) -> Settings:
     if default_provider not in providers:
         raise ConfigError(f"Default provider {default_provider!r} is not configured.")
 
+    search_value = raw.get("search", {})
+    if not isinstance(search_value, dict):
+        raise ConfigError("search must be an object with adapter and base_url settings.")
+    search_adapter = str(search_value.get("adapter", "duckduckgo-html")).strip().casefold()
+    search_base_url = str(search_value.get("base_url", "")).strip()
+    if search_adapter == "duckduckgo-html":
+        if search_base_url:
+            raise ConfigError("DuckDuckGo search does not accept a configured base_url.")
+    elif search_adapter == "searxng-json":
+        from jarvis.research import ResearchError, normalize_searxng_base_url
+
+        try:
+            search_base_url = normalize_searxng_base_url(search_base_url)
+        except ResearchError as exc:
+            raise ConfigError(f"Invalid SearXNG search endpoint: {exc}") from exc
+    else:
+        raise ConfigError("search.adapter must be 'duckduckgo-html' or 'searxng-json'.")
+
     max_index = max(1_024, min(int(raw.get("max_index_file_bytes", 2_000_000)), 64_000_000))
     max_read = max(1_024, min(int(raw.get("max_read_bytes", 1_000_000)), 16_000_000))
     max_rounds = max(1, min(int(raw.get("max_tool_rounds", 12)), 64))
@@ -324,6 +345,8 @@ def load_settings(config_path: Path | None = None) -> Settings:
         max_mission_model_tokens=max_mission_tokens,
         max_mission_model_requests=max_mission_requests,
         max_model_output_tokens=max_output_tokens,
+        search_adapter=search_adapter,
+        search_base_url=search_base_url,
     )
     if needs_upgrade:
         try:
@@ -386,6 +409,11 @@ def _migrate_config_document(raw: dict[str, Any]) -> tuple[dict[str, Any], bool]
             document.setdefault("max_model_output_tokens", DEFAULT_MAX_MODEL_OUTPUT_TOKENS)
             document["config_version"] = 4
             version = 4
+            changed = True
+        elif version == 4:
+            document.setdefault("search", {"adapter": "duckduckgo-html", "base_url": ""})
+            document["config_version"] = 5
+            version = 5
             changed = True
         else:  # pragma: no cover - protects future version additions
             raise ConfigError(f"No config migration is available from version {version}.")

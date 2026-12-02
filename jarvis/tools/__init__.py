@@ -11,6 +11,7 @@ from jarvis.tools.memory import install_memory_tools
 from jarvis.tools.registry import Tool, ToolContext, ToolError, ToolRegistry
 from jarvis.tools.system import install_system_tools
 from jarvis.config import ProviderSettings
+from jarvis.research import SearchBackend
 
 
 def install_builtin_tools(
@@ -18,13 +19,14 @@ def install_builtin_tools(
     provider_settings: ProviderSettings | None = None,
     provider_profiles: dict[str, ProviderSettings] | None = None,
     default_provider_name: str | None = None,
+    search_backend: SearchBackend | None = None,
 ) -> None:
     install_mission_tools(registry)
     install_file_tools(registry)
     install_skill_tools(registry)
     install_desktop_tools(registry)
     install_browser_tools(registry)
-    install_research_tools(registry)
+    install_research_tools(registry, search_backend)
     install_memory_tools(registry)
     install_system_tools(registry)
     if provider_settings:

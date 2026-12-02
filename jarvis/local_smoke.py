@@ -201,7 +201,9 @@ def run(model: str, base_url: str, timeout: int) -> dict[str, object]:
             max_tool_rounds=3,
             providers={"local-smoke": provider},
             default_provider="local-smoke",
-            max_mission_model_tokens=4_096,
+            # The smoke mission needs one tool call and a follow-up model turn.
+            # Keep this bounded while leaving room for both context reservations.
+            max_mission_model_tokens=8_192,
             max_mission_model_requests=4,
             max_model_output_tokens=128,
         )
