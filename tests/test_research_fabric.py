@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +9,7 @@ from unittest.mock import patch
 
 from jarvis.config import Settings
 from jarvis.privacy import MissionPrivacy, PrivacyError
-from jarvis.research import SearchResult
+from jarvis.research import FetchedPage, ResearchError, SearchResult
 from jarvis.storage import StateStore
 from jarvis.tools.files import install_file_tools
 from jarvis.tools.registry import ToolContext, ToolRegistry
@@ -247,6 +248,282 @@ class ResearchFabricTests(unittest.TestCase):
         names = {item["function"]["name"] for item in registry.schemas(private_online)}
         self.assertNotIn("research.search_all", names)
         self.assertNotIn("research.search", names)
+
+    def test_browser_capture_saves_redacted_encrypted_mission_source_without_screenshot(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = self._settings(base / "data", ())
+            content = "Quarterly roadmap: launch the offline-first operator."
+            content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            source_url = "https://example.com/private/workspace?token=do-not-store#overview"
+            observation = {
+                "layers": {
+                    "page_text": {
+                        "status": "available",
+                        "content": content,
+                        "source_url": source_url,
+                        "observed_at": "2026-12-02T10:11:12Z",
+                        "content_sha256": content_hash,
+                        "truncated": False,
+                        "source_type": "visible_browser_accessibility_tree",
+                    },
+                    "uia": {"url": source_url},
+                }
+            }
+
+            with StateStore(settings.database_path) as store:
+                mission_id = store.create_mission("capture browser evidence", "local", {"locality": "local"}, [])
+                context = ToolContext(settings, store, MissionPrivacy("local"), mission_id)
+                registry = ToolRegistry()
+                install_research_tools(registry, FakeSearchBackend())
+                with patch("jarvis.tools.browser._observe", return_value=observation) as observe:
+                    captured = registry.execute(
+                        "research.capture_browser",
+                        {"title": "Roadmap - Browser"},
+                        context,
+                        lambda *_: self.fail("Read-only browser capture must not ask for action approval."),
+                    )
+                observe_args = observe.call_args.args[0]
+                self.assertTrue(observe_args["include_page_text"])
+                self.assertFalse(observe_args["include_screenshot"])
+                self.assertNotIn("do-not-store", captured["url"])
+                self.assertNotIn("overview", captured["url"])
+
+                saved = store.get_research_source(mission_id, captured["source_id"])
+                self.assertIsNotNone(saved)
+                self.assertEqual(saved["source_type"], "active_browser")
+                self.assertEqual(saved["text"], content)
+                self.assertEqual(saved["content_sha256"], content_hash)
+                self.assertEqual(saved["trust"], "untrusted_active_browser_content")
+                row = store._db.execute(
+                    "SELECT payload FROM research_sources WHERE id=?", (captured["source_id"],)
+                ).fetchone()
+                self.assertNotIn(content.encode("utf-8"), bytes(row["payload"]))
+
+                reopened = registry.execute(
+                    "research.read_source",
+                    {"source_id": captured["source_id"]},
+                    context,
+                    lambda *_: self.fail("Source reading must not ask for action approval."),
+                )
+                self.assertEqual(reopened["excerpt"], content)
+                self.assertEqual(reopened["source_type"], "active_browser")
+
+    def test_online_run_cannot_list_or_read_browser_source_without_desktop_grant(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = self._settings(base / "data", ())
+            browser_text = "Private account workspace summary"
+            public_text = "Public product documentation"
+            with StateStore(settings.database_path) as store:
+                mission_id = store.create_mission("review saved sources", "online", {"locality": "online"}, [])
+                browser_source_id = store.add_research_source(mission_id, {
+                    "source_type": "active_browser",
+                    "url": "https://example.com/account",
+                    "title": "Visible page on example.com",
+                    "retrieved_at": "2026-12-02T10:11:12Z",
+                    "content_sha256": hashlib.sha256(browser_text.encode("utf-8")).hexdigest(),
+                    "text": browser_text,
+                    "text_chars": len(browser_text),
+                    "truncated": False,
+                    "trust": "untrusted_active_browser_content",
+                })
+                public_source_id = store.add_research_source(mission_id, {
+                    "source_type": "public_web",
+                    "url": "https://example.org/docs",
+                    "title": "Public docs",
+                    "retrieved_at": "2026-12-02T10:11:12Z",
+                    "content_sha256": hashlib.sha256(public_text.encode("utf-8")).hexdigest(),
+                    "text": public_text,
+                    "text_chars": len(public_text),
+                    "truncated": False,
+                    "trust": "untrusted_public_web_content",
+                })
+                registry = ToolRegistry()
+                install_research_tools(registry, FakeSearchBackend())
+                private_context = ToolContext(
+                    settings,
+                    store,
+                    MissionPrivacy("online", prompt_approved_for_cloud=True),
+                    mission_id,
+                )
+                private_names = {item["function"]["name"] for item in registry.schemas(private_context.privacy)}
+                self.assertNotIn("research.capture_browser", private_names)
+
+                visible = registry.execute(
+                    "research.sources", {}, private_context,
+                    lambda *_: self.fail("Source listing must not ask for action approval."),
+                )
+                self.assertEqual([item["source_id"] for item in visible["sources"]], [public_source_id])
+                with self.assertRaises(PrivacyError):
+                    registry.execute(
+                        "research.read_source",
+                        {"source_id": browser_source_id},
+                        private_context,
+                        lambda *_: False,
+                    )
+
+                shared_context = ToolContext(
+                    settings,
+                    store,
+                    MissionPrivacy(
+                        "online",
+                        prompt_approved_for_cloud=True,
+                        desktop_approved_for_cloud=True,
+                    ),
+                    mission_id,
+                )
+                reopened = registry.execute(
+                    "research.read_source",
+                    {"source_id": browser_source_id},
+                    shared_context,
+                    lambda *_: self.fail("Source reading must not ask for action approval."),
+                )
+                self.assertEqual(reopened["excerpt"], browser_text)
+
+    def test_browser_capture_rejects_mismatched_content_hash_without_saving_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = self._settings(base / "data", ())
+            observation = {
+                "layers": {
+                    "page_text": {
+                        "status": "available",
+                        "content": "This changed after the browser observation.",
+                        "source_url": "https://example.com/docs",
+                        "observed_at": "2026-12-02T10:11:12Z",
+                        "content_sha256": "0" * 64,
+                    }
+                }
+            }
+            with StateStore(settings.database_path) as store:
+                mission_id = store.create_mission("reject bad browser evidence", "local", {"locality": "local"}, [])
+                context = ToolContext(settings, store, MissionPrivacy("local"), mission_id)
+                registry = ToolRegistry()
+                install_research_tools(registry, FakeSearchBackend())
+                with patch("jarvis.tools.browser._observe", return_value=observation):
+                    with self.assertRaises(ResearchError):
+                        registry.execute(
+                            "research.capture_browser",
+                            {"title": "Docs - Browser"},
+                            context,
+                            lambda *_: False,
+                        )
+                self.assertEqual(store.list_research_sources(mission_id), [])
+
+    def test_refresh_source_preserves_old_snapshot_and_records_only_changed_versions(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = self._settings(base / "data", ())
+            old_text = "The public page says version one."
+            new_text = "The public page now says version two."
+            source_url = "https://example.com/report"
+            old_hash = hashlib.sha256(old_text.encode("utf-8")).hexdigest()
+            new_hash = hashlib.sha256(new_text.encode("utf-8")).hexdigest()
+            current_page = FetchedPage(
+                url=source_url,
+                title="Current report",
+                content_type="text/html",
+                text=new_text,
+                content_sha256=new_hash,
+                retrieved_at="2026-12-02T12:00:00+00:00",
+                response_bytes=220,
+                truncated=False,
+            )
+
+            with StateStore(settings.database_path) as store:
+                mission_id = store.create_mission("check report freshness", "local", {"locality": "local"}, [])
+                old_source_id = store.add_research_source(mission_id, {
+                    "source_type": "public_web",
+                    "url": source_url,
+                    "title": "Old report",
+                    "content_type": "text/html",
+                    "retrieved_at": "2026-11-30T12:00:00+00:00",
+                    "content_sha256": old_hash,
+                    "response_bytes": 180,
+                    "text": old_text,
+                    "text_chars": len(old_text),
+                    "truncated": False,
+                    "trust": "untrusted_public_web_content",
+                })
+                context = ToolContext(
+                    settings,
+                    store,
+                    MissionPrivacy("local", web_access_approved=True),
+                    mission_id,
+                )
+                registry = ToolRegistry()
+                install_research_tools(registry, FakeSearchBackend())
+
+                with patch("jarvis.tools.research.fetch_public_page", return_value=current_page) as fetch:
+                    changed = registry.execute(
+                        "research.refresh_source",
+                        {"source_id": old_source_id},
+                        context,
+                        lambda *_: self.fail("A public-page refresh must not ask for action approval."),
+                    )
+                    unchanged = registry.execute(
+                        "research.refresh_source",
+                        {"source_id": changed["current_version_source_id"]},
+                        context,
+                        lambda *_: self.fail("A public-page refresh must not ask for action approval."),
+                    )
+
+                self.assertEqual(fetch.call_count, 2)
+                self.assertEqual(changed["status"], "changed")
+                self.assertTrue(changed["new_source_version_created"])
+                new_source_id = changed["current_version_source_id"]
+                self.assertNotEqual(new_source_id, old_source_id)
+                self.assertEqual(changed["previous_content_sha256"], old_hash)
+                self.assertEqual(changed["current_content_sha256"], new_hash)
+                old_saved = store.get_research_source(mission_id, old_source_id)
+                new_saved = store.get_research_source(mission_id, new_source_id)
+                self.assertEqual(old_saved["text"], old_text)
+                self.assertEqual(new_saved["text"], new_text)
+                self.assertEqual(new_saved["refresh_of_source_id"], old_source_id)
+                self.assertEqual(unchanged["status"], "unchanged")
+                self.assertFalse(unchanged["new_source_version_created"])
+                self.assertEqual(unchanged["current_version_source_id"], new_source_id)
+                self.assertEqual(len(store.list_research_sources(mission_id)), 2)
+
+    def test_refresh_source_requires_web_grant_and_refuses_browser_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = self._settings(base / "data", ())
+            browser_text = "Visible account page"
+            with StateStore(settings.database_path) as store:
+                mission_id = store.create_mission("do not network-refresh browser state", "local", {"locality": "local"}, [])
+                browser_source_id = store.add_research_source(mission_id, {
+                    "source_type": "active_browser",
+                    "url": "https://example.com/account",
+                    "title": "Visible page on example.com",
+                    "retrieved_at": "2026-12-02T10:11:12Z",
+                    "content_sha256": hashlib.sha256(browser_text.encode("utf-8")).hexdigest(),
+                    "text": browser_text,
+                    "text_chars": len(browser_text),
+                    "truncated": False,
+                    "trust": "untrusted_active_browser_content",
+                })
+                registry = ToolRegistry()
+                install_research_tools(registry, FakeSearchBackend())
+                no_web = ToolContext(settings, store, MissionPrivacy("local"), mission_id)
+                names = {item["function"]["name"] for item in registry.schemas(no_web.privacy)}
+                self.assertNotIn("research.refresh_source", names)
+
+                with patch("jarvis.tools.research.fetch_public_page") as fetch:
+                    with self.assertRaises(ResearchError):
+                        registry.execute(
+                            "research.refresh_source",
+                            {"source_id": browser_source_id},
+                            ToolContext(
+                                settings,
+                                store,
+                                MissionPrivacy("local", web_access_approved=True),
+                                mission_id,
+                            ),
+                            lambda *_: False,
+                        )
+                    fetch.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -85,6 +85,21 @@ def install_research_tools(
         execute=_fetch,
     ))
     registry.add(Tool(
+        name="research.refresh_source",
+        description=(
+            "Re-fetch one saved public-web source under this run's web-access grant and compare normalized extracted-text hashes. "
+            "If the text changed, save a new immutable source version linked to the old one; active-browser sources cannot be refreshed over the network."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {"source_id": {"type": "integer", "minimum": 1}},
+            "required": ["source_id"],
+            "additionalProperties": False,
+        },
+        sensitivity="network_read",
+        execute=_refresh_source,
+    ))
+    registry.add(Tool(
         name="research.capture_browser",
         description=(
             "Save bounded text from one visible browser page as an encrypted mission research source. This reads the current accessibility tree only; "
@@ -251,6 +266,23 @@ def _fetch(args: dict[str, Any], context: ToolContext) -> dict[str, Any]:
     _check_cancelled(context)
     page = fetch_public_page(str(args["url"]))
     _check_cancelled(context)
+    source_id = _store_public_page(page, context)
+    return {
+        "source_id": source_id,
+        "title": page.title,
+        "url": page.url,
+        "retrieved_at": page.retrieved_at,
+        "content_sha256": page.content_sha256,
+        "excerpt_start": 0,
+        "excerpt_end": min(len(page.text), MAX_SOURCE_EXCERPT_CHARS),
+        "excerpt": page.text[:MAX_SOURCE_EXCERPT_CHARS],
+        "text_chars": len(page.text),
+        "truncated": page.truncated,
+        "trust": "untrusted_public_web_content; cite only claims supported by an exact excerpt",
+    }
+
+
+def _store_public_page(page: Any, context: ToolContext, *, refresh_of_source_id: int | None = None) -> int:
     source = {
         "source_type": "public_web",
         "url": page.url,
@@ -264,19 +296,48 @@ def _fetch(args: dict[str, Any], context: ToolContext) -> dict[str, Any]:
         "truncated": page.truncated,
         "trust": "untrusted_public_web_content",
     }
-    source_id = context.store.add_research_source(context.mission_id, source)
+    if refresh_of_source_id is not None:
+        source["refresh_of_source_id"] = refresh_of_source_id
+    return context.store.add_research_source(context.mission_id, source)
+
+
+def _refresh_source(args: dict[str, Any], context: ToolContext) -> dict[str, Any]:
+    _check_cancelled(context)
+    source_id = int(args["source_id"])
+    previous = context.store.get_research_source(context.mission_id, source_id)
+    if previous is None:
+        raise ResearchError("That source ID does not belong to this mission or no longer exists.")
+    if previous.get("source_type", "public_web") != "public_web":
+        raise ResearchError("Only public-web sources can be refreshed over the network; recapture browser sources from the visible page.")
+
+    page = fetch_public_page(str(previous["url"]))
+    _check_cancelled(context)
+    content_changed = page.content_sha256 != previous["content_sha256"]
+    refreshed_source_id = None
+    if content_changed:
+        refreshed_source_id = _store_public_page(page, context, refresh_of_source_id=source_id)
     return {
+        "status": "changed" if content_changed else "unchanged",
+        "comparison_basis": "SHA-256 of normalized extracted page text; this does not compare raw HTML or prove claim support",
         "source_id": source_id,
+        "current_version_source_id": refreshed_source_id or source_id,
+        "new_source_version_created": content_changed,
+        "refreshed_source_id": refreshed_source_id,
+        "previous_url": previous["url"],
+        "current_url": page.url,
+        "locator_changed": page.url != previous["url"],
+        "previous_retrieved_at": previous["retrieved_at"],
+        "checked_at": page.retrieved_at,
+        "previous_content_sha256": previous["content_sha256"],
+        "current_content_sha256": page.content_sha256,
+        "content_changed": content_changed,
         "title": page.title,
-        "url": page.url,
-        "retrieved_at": page.retrieved_at,
-        "content_sha256": page.content_sha256,
         "excerpt_start": 0,
         "excerpt_end": min(len(page.text), MAX_SOURCE_EXCERPT_CHARS),
         "excerpt": page.text[:MAX_SOURCE_EXCERPT_CHARS],
         "text_chars": len(page.text),
         "truncated": page.truncated,
-        "trust": "untrusted_public_web_content; cite only claims supported by an exact excerpt",
+        "trust": "untrusted public-web content; a matching text hash does not prove that a saved claim remains supported",
     }
 
 
@@ -371,6 +432,7 @@ def _list_sources(args: dict[str, Any], context: ToolContext) -> dict[str, Any]:
                 "content_sha256": item["content_sha256"],
                 "text_chars": item["text_chars"],
                 "truncated": item["truncated"],
+                "refresh_of_source_id": item.get("refresh_of_source_id"),
             }
             for item in sources[:limit]
         ],
