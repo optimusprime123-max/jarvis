@@ -38,12 +38,21 @@ from jarvis.config import (
     load_settings,
 )
 from jarvis.context import ContextBudgetError, ContextWindowManager, estimate_input_tokens
-from jarvis.models.base import ModelError, ModelRequest, ModelResponse, ToolCall
+from jarvis.models.base import (
+    ModelError,
+    ModelRequest,
+    ModelResponse,
+    ProviderCapabilities,
+    ToolCall,
+    complete_provider,
+    provider_capabilities,
+)
 from jarvis.models.http import MAX_PROVIDER_JSON_BYTES, post_json
 from jarvis.models.anthropic import AnthropicProvider, _anthropic_messages
 from jarvis.models.gemini import GeminiProvider, _gemini_body
 from jarvis.models.openai import OpenAIChatProvider, OpenAIResponsesProvider, _chat_messages, _responses_input
 from jarvis.models.opencode import OpenCodeProvider
+from jarvis.models.ollama import OllamaProvider
 from jarvis.privacy import MissionPrivacy, PrivacyError
 from jarvis.storage import ModelBudgetExceeded, SCHEMA_VERSION, StateStore, StorageError
 from jarvis.tools import desktop as desktop_tools
@@ -1609,8 +1618,8 @@ class AgentSwarmTests(unittest.TestCase):
             base = Path(temp)
             settings = make_settings(base / "data", ())
             # The complete built-in tool catalog plus the worker summaries must
-            # fit; 8K now correctly pauses before the first model call.
-            provider_settings = ProviderSettings("fake", "local", "http://local.test", "test", "", context_window_tokens=16_384)
+            # fit; 8K correctly pauses before the first model call.
+            provider_settings = ProviderSettings("fake", "local", "http://local.test", "test", "", context_window_tokens=24_576)
             parent = QueueProvider(
                 ModelResponse(
                     tool_calls=[
@@ -1751,6 +1760,81 @@ class ConfigUpgradeTests(unittest.TestCase):
 
 
 class ProviderAdapterTests(unittest.TestCase):
+    def test_builtin_adapters_publish_versioned_capabilities(self) -> None:
+        settings = ProviderSettings("fixture", "local", "http://127.0.0.1", "model", "", 5)
+        openai = provider_capabilities(OpenAIChatProvider(settings))
+        ollama = provider_capabilities(OllamaProvider(settings))
+        opencode = provider_capabilities(OpenCodeProvider(settings))
+
+        self.assertEqual(openai.contract_version, 1)
+        self.assertEqual(openai.protocol, "openai-chat-completions")
+        self.assertEqual(openai.tool_calling_mode, "native")
+        self.assertTrue(openai.image_input)
+        self.assertTrue(openai.output_token_limit)
+        self.assertEqual(ollama.tool_calling_mode, "native")
+        self.assertEqual(opencode.tool_calling_mode, "prompted_json")
+        self.assertFalse(opencode.image_input)
+        self.assertFalse(opencode.output_token_limit)
+        self.assertFalse(opencode.usage_reporting)
+        self.assertFalse(opencode.streaming)
+        self.assertFalse(opencode.request_cancellation)
+
+    def test_provider_preflight_rejects_explicitly_unsupported_features(self) -> None:
+        class TextOnlyProvider:
+            capabilities = ProviderCapabilities(
+                protocol="fixture-text-only",
+                tool_calling_mode="unsupported",
+                image_input=False,
+            )
+
+            def __init__(self) -> None:
+                self.called = False
+
+            def complete(self, _request: ModelRequest) -> ModelResponse:
+                self.called = True
+                return ModelResponse(text="unexpected")
+
+        provider = TextOnlyProvider()
+        tools = [{"type": "function", "function": {"name": "files.search", "parameters": {"type": "object"}}}]
+        with self.assertRaisesRegex(ModelError, "does not support Jarvis tool calls"):
+            complete_provider(provider, ModelRequest("model", [{"role": "user", "content": "search"}], tools))
+        self.assertFalse(provider.called)
+
+        image = {"mime_type": "image/jpeg", "data": "aGVsbG8=", "width": 2, "height": 2}
+        with self.assertRaisesRegex(ModelError, "cannot encode image input"):
+            complete_provider(
+                provider,
+                ModelRequest("model", [{"role": "user", "content": "inspect", "images": [image]}], []),
+            )
+        self.assertFalse(provider.called)
+
+    def test_legacy_provider_without_declaration_remains_compatible_and_response_is_checked(self) -> None:
+        provider = QueueProvider(ModelResponse(text="legacy adapter works"))
+        self.assertEqual(provider_capabilities(provider).tool_calling_mode, "unknown")
+        response = complete_provider(provider, ModelRequest("model", [{"role": "user", "content": "hi"}], []))
+        self.assertEqual(response.text, "legacy adapter works")
+
+        class BrokenProvider:
+            def complete(self, _request: ModelRequest) -> object:
+                return {"text": "not normalized"}
+
+        with self.assertRaisesRegex(ModelError, "must return ModelResponse"):
+            complete_provider(BrokenProvider(), ModelRequest("model", [{"role": "user", "content": "hi"}], []))
+
+    def test_providers_command_displays_adapter_capabilities_without_network_access(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            config = initialize_config(Path(temporary) / "data")
+            output = StringIO()
+            with redirect_stdout(output):
+                status = main(["--config", str(config), "providers", "--capabilities"])
+
+        self.assertEqual(status, 0)
+        self.assertIn("opencode", output.getvalue())
+        self.assertIn("protocol=opencode-generate-text", output.getvalue())
+        self.assertIn("tool_calls=prompted_json", output.getvalue())
+        self.assertIn("images=no", output.getvalue())
+        self.assertIn("output_limit=unavailable", output.getvalue())
+
     def test_vision_image_is_mapped_to_openai_chat_and_responses_formats(self) -> None:
         image = {"mime_type": "image/jpeg", "data": "aGVsbG8=", "width": 320, "height": 240}
         messages = [{"role": "user", "content": "What is visible?", "images": [image]}]
@@ -2059,7 +2143,18 @@ class StorageAndFileTests(unittest.TestCase):
                 def __init__(self, _settings, store, _provider_name, _provider_settings, _approve):
                     self.store = store
 
-                def resume(self, mission_id, instruction, *, approve_cloud_prompt=False, schedule_id=None, schedule_claim_token=None):
+                def resume(
+                    self,
+                    mission_id,
+                    instruction,
+                    *,
+                    approve_cloud_prompt=False,
+                    schedule_id=None,
+                    schedule_claim_token=None,
+                    allow_web=False,
+                    use_memory=False,
+                    share_memory=False,
+                ):
                     self.calls.append((mission_id, approve_cloud_prompt))
                     messages = self.store.load_mission(mission_id)["messages"]
                     messages.append({"role": "user", "content": instruction})

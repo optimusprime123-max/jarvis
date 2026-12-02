@@ -14,6 +14,7 @@ from uuid import uuid4
 from jarvis.config import ProviderSettings
 from jarvis.context import ContextWindowManager
 from jarvis.models import ModelRequest, create_provider
+from jarvis.models.base import complete_provider, validate_provider_request
 from jarvis.privacy import PrivacyError
 from jarvis.tools.agent_workspace import (
     MAX_WORKSPACE_FILE_BYTES,
@@ -515,6 +516,8 @@ def _run_worker(
         _raise_if_worker_cancelled(context)
         prepared = context_manager.prepare(messages, schemas)
         output_limit = min(context.settings.max_model_output_tokens, context_manager.output_budget_tokens)
+        model_request = ModelRequest(provider_settings.model, prepared.messages, schemas, output_limit)
+        validate_provider_request(provider, model_request)
         reservation = context.store.reserve_mission_model_call(
             context.mission_id,
             context.actor,
@@ -528,9 +531,7 @@ def _run_worker(
         if context.cancellation_event is not None and context.cancellation_event.is_set():
             context.store.settle_mission_model_call(reservation["call_id"], None)
             raise WorkerCancelled("The mission was interrupted before the worker request was sent.")
-        response = provider.complete(
-            ModelRequest(provider_settings.model, prepared.messages, schemas, output_limit)
-        )
+        response = complete_provider(provider, model_request)
         context.store.settle_mission_model_call(reservation["call_id"], response.usage)
         if not response.tool_calls:
             result = {

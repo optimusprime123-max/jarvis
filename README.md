@@ -112,7 +112,7 @@ OpenCode is configured as **online by default** because its local server can rou
 
 Built-in packs cover visible research, file investigation, repository engineering, desktop operation, and careful writing. Install extra `SKILL.md` folders under `%LOCALAPPDATA%\Jarvis\skills` to make workflows available through `skills.list` and `skills.load`. The initialized config also includes `%USERPROFILE%\.codex\skills` when that folder exists. Skill text is treated as untrusted guidance and cannot expand the tools or file roots granted to a mission. Remove saved mission history with `jarvis missions delete MISSION_ID`.
 
-OpenAI-compatible profiles can connect to services such as Ollama, Kimi, DeepSeek, OpenRouter, and other gateways that implement Chat Completions. For another native protocol, install a Python package that exposes the `jarvis.model_adapters` entry point. An adapter receives `ProviderSettings`, implements `complete(ModelRequest)`, and returns the shared `ModelResponse` / `ToolCall` contract. A vision-capable adapter may map user-message `images` entries (`mime_type`, base64 `data`, and optional `width`/`height`) to its native format; a text-only adapter should reject images with a clear error.
+OpenAI-compatible profiles can connect to services such as Ollama, Kimi, DeepSeek, OpenRouter, and other gateways that implement Chat Completions. For another native protocol, install a Python package that exposes the `jarvis.model_adapters` entry point. An adapter receives `ProviderSettings`, implements `complete(ModelRequest)`, and returns the shared `ModelResponse` / `ToolCall` contract. It may also declare the versioned `ProviderCapabilities` contract: protocol name, tool-call mode, image mapping, output-limit mapping, usage normalization, streaming, and request cancellation. These are adapter-level facts; model and endpoint support can still vary. Legacy adapters without a declaration remain usable with unknown capabilities, while Jarvis blocks requests only when an adapter explicitly declares a requested tool or image feature unsupported. Provider responses are checked against the normalized contract before the mission continues. Run `jarvis providers --capabilities` to inspect each configured adapter; this loads adapter code but does not contact model endpoints.
 
 ## Current commands
 
@@ -120,6 +120,7 @@ OpenAI-compatible profiles can connect to services such as Ollama, Kimi, DeepSee
 jarvis init [--data-dir PATH]
 jarvis doctor
 jarvis providers
+jarvis providers --capabilities
 jarvis roots list | drives | add PATH | remove PATH
 jarvis files index [--force]
 jarvis files status

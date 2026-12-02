@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from jarvis.models.base import ConfiguredProvider, ModelError, ModelRequest, ModelResponse, ToolCall
+from jarvis.models.base import ConfiguredProvider, ModelError, ModelRequest, ModelResponse, ProviderCapabilities, ToolCall
 from jarvis.models.http import api_key, post_json, usage_counts
 from jarvis.models.images import message_images
 
@@ -13,6 +13,16 @@ _RESERVED_OPTIONS = {"num_ctx", "num_predict"}
 
 class OllamaProvider(ConfiguredProvider):
     """Native Ollama chat adapter with Jarvis-enforced context and output ceilings."""
+
+    capabilities = ProviderCapabilities(
+        protocol="ollama-native-chat",
+        tool_calling_mode="native",
+        image_input=True,
+        output_token_limit=True,
+        usage_reporting=True,
+        streaming=False,
+        request_cancellation=False,
+    )
 
     def complete(self, request: ModelRequest) -> ModelResponse:
         if not self.settings.base_url:

@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from jarvis.agent import MissionRunner
 from jarvis.config import ProviderSettings, Settings
 from jarvis.models import create_provider
-from jarvis.models.base import ModelProvider, ModelRequest, ModelResponse
+from jarvis.models.base import ModelProvider, ModelRequest, ModelResponse, provider_capabilities
 from jarvis.storage import StateStore
 from jarvis.tools.registry import Tool, ToolContext, ToolRegistry
 
@@ -30,6 +30,7 @@ class _MeasuredProvider:
 
     def __init__(self, provider: ModelProvider, mission_started: float):
         self.provider = provider
+        self.capabilities = provider_capabilities(provider)
         self.mission_started = mission_started
         self.first_response_seconds: float | None = None
         self.requests: list[dict[str, object]] = []

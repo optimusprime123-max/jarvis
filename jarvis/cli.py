@@ -33,6 +33,11 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.set_defaults(handler=_doctor)
 
     providers = sub.add_parser("providers", help="List configured model backends")
+    providers.add_argument(
+        "--capabilities",
+        action="store_true",
+        help="Load configured adapters and show their declared protocol capabilities",
+    )
     providers.set_defaults(handler=_providers)
 
     roots = sub.add_parser("roots", help="Manage folders Jarvis may access")
@@ -187,9 +192,34 @@ def _doctor(args: argparse.Namespace) -> int:
 
 def _providers(args: argparse.Namespace) -> int:
     settings = _settings(args)
+    show_capabilities = getattr(args, "capabilities", False)
+    if show_capabilities:
+        from jarvis.models import create_provider
+        from jarvis.models.base import provider_capabilities
+
+    def support(value: bool | None, *, yes: str = "yes", no: str = "no") -> str:
+        return yes if value is True else no if value is False else "unknown"
+
     print(f"Default: {settings.default_provider}")
     for name, provider in settings.providers.items():
         print(f"{name:14} {provider.locality:6} {provider.adapter:20} model={provider.model or '(not set)'}")
+        if show_capabilities:
+            try:
+                capabilities = provider_capabilities(create_provider(provider))
+            except Exception as exc:
+                print(f"  capabilities: unavailable ({type(exc).__name__})")
+                continue
+
+            print(
+                "  capabilities: "
+                f"protocol={capabilities.protocol}; "
+                f"tool_calls={capabilities.tool_calling_mode}; "
+                f"images={support(capabilities.image_input)}; "
+                f"output_limit={support(capabilities.output_token_limit, yes='mapped', no='unavailable')}; "
+                f"usage={support(capabilities.usage_reporting, yes='normalized', no='unavailable')}; "
+                f"streaming={support(capabilities.streaming)}; "
+                f"request_cancellation={support(capabilities.request_cancellation)}"
+            )
     return 0
 
 

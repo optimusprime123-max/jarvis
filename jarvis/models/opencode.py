@@ -3,13 +3,23 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from jarvis.models.base import ConfiguredProvider, ModelError, ModelRequest, ModelResponse, ToolCall
+from jarvis.models.base import ConfiguredProvider, ModelError, ModelRequest, ModelResponse, ProviderCapabilities, ToolCall
 from jarvis.models.http import api_key, post_json
 from jarvis.models.images import message_images
 
 
 class OpenCodeProvider(ConfiguredProvider):
     """Use OpenCode's stateless local generation API; Jarvis retains tool execution and approvals."""
+
+    capabilities = ProviderCapabilities(
+        protocol="opencode-generate-text",
+        tool_calling_mode="prompted_json",
+        image_input=False,
+        output_token_limit=False,
+        usage_reporting=False,
+        streaming=False,
+        request_cancellation=False,
+    )
 
     def complete(self, request: ModelRequest) -> ModelResponse:
         if not self.settings.base_url:

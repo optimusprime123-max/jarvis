@@ -9,7 +9,7 @@ from uuid import uuid4
 from jarvis.config import ProviderSettings, Settings
 from jarvis.context import ContextBudgetError, ContextWindowManager
 from jarvis.models import ModelError, ModelRequest, create_provider
-from jarvis.models.base import ModelProvider
+from jarvis.models.base import ModelProvider, complete_provider, validate_provider_request
 from jarvis.privacy import MissionPrivacy
 from jarvis.storage import ModelBudgetExceeded, StateStore
 from jarvis.tools import install_builtin_tools
@@ -199,6 +199,8 @@ class MissionRunner:
                         "input_budget_tokens": context_manager.input_budget_tokens,
                     })
                 output_limit = min(self.settings.max_model_output_tokens, context_manager.output_budget_tokens)
+                model_request = ModelRequest(self.provider_settings.model, prepared.messages, schemas, output_limit)
+                validate_provider_request(self.provider, model_request)
                 reservation = self.store.reserve_mission_model_call(
                     mission_id,
                     "lead",
@@ -207,9 +209,7 @@ class MissionRunner:
                     self.settings.max_mission_model_tokens,
                     self.settings.max_mission_model_requests,
                 )
-                response = self.provider.complete(
-                    ModelRequest(self.provider_settings.model, prepared.messages, schemas, output_limit)
-                )
+                response = complete_provider(self.provider, model_request)
                 self.store.settle_mission_model_call(reservation["call_id"], response.usage)
                 rounds += 1
                 self.store.add_event(mission_id, "model_response", {
