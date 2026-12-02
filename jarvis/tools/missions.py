@@ -84,7 +84,7 @@ def install_mission_tools(registry: ToolRegistry) -> None:
             "Schedule one mission continuation for a future time, optionally repeating it a bounded number of times "
             "at a fixed interval after each successful completion. due_at must be ISO 8601 with a timezone. "
             "repeat_interval_seconds must be 60 to 31557600 and repeat_count is 1 to 365 additional runs; provide both or neither. "
-            "The runtime is opt-in: use `jarvis scheduler run-due` or an OS scheduler to dispatch it. "
+            "The runtime is opt-in: use `jarvis scheduler run-due`, keep `jarvis scheduler watch` running for local jobs, or use an OS scheduler to dispatch it. "
             "Online missions require fresh --approve-cloud approval and interactive confirmation for every run."
         ),
         parameters={

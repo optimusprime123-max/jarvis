@@ -4,9 +4,11 @@ import argparse
 import getpass
 import json
 import os
+import signal
 import sys
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from typing import Any, Sequence
 from urllib.parse import urlparse
 
@@ -15,6 +17,7 @@ from jarvis.config import ConfigError, Settings, initialize_config, load_setting
 from jarvis.models import ModelError, provider_names
 from jarvis.memory import search_user_memories
 from jarvis.privacy import PrivacyError
+from jarvis.scheduler import run_watch_loop
 from jarvis.storage import MissionRunBusyError, StateStore
 from jarvis.tools.registry import Tool
 from jarvis.tools.files import index_roots
@@ -118,7 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     memory_delete.add_argument("--yes", action="store_true", help="Confirm deletion without an interactive prompt")
     memory_delete.set_defaults(handler=_memory_delete)
 
-    scheduler = sub.add_parser("scheduler", help="Inspect and dispatch scheduled local mission continuations")
+    scheduler = sub.add_parser("scheduler", help="Inspect, dispatch, and watch scheduled mission continuations")
     schedule_actions = scheduler.add_subparsers(dest="scheduler_action", required=True)
     schedule_list = schedule_actions.add_parser("list", help="List scheduled mission continuations")
     schedule_list.add_argument("--limit", type=int, default=50)
@@ -130,6 +133,13 @@ def build_parser() -> argparse.ArgumentParser:
     run_due.add_argument("--use-memory", action="store_true", help="Allow local missions in this dispatch to retrieve saved memories")
     run_due.add_argument("--share-memory", action="store_true", help="Allow online missions in this dispatch to use saved memories")
     run_due.set_defaults(handler=_scheduler_run_due)
+    watch = schedule_actions.add_parser(
+        "watch",
+        help="Keep checking the durable queue and dispatch due local continuations",
+    )
+    watch.add_argument("--interval-seconds", type=int, default=30)
+    watch.add_argument("--limit", type=int, default=10)
+    watch.set_defaults(handler=_scheduler_watch)
     schedule_cancel = schedule_actions.add_parser("cancel", help="Cancel one pending continuation")
     schedule_cancel.add_argument("schedule_id")
     schedule_cancel.set_defaults(handler=_scheduler_cancel)
@@ -601,15 +611,24 @@ def _scheduler_run_due(args: argparse.Namespace) -> int:
     with StateStore(settings.database_path) as store:
         due_schedules = store.list_due_mission_schedules(limit=args.limit)
         if not due_schedules:
-            print("No due scheduled continuations.")
+            if not getattr(args, "quiet", False):
+                print("No due scheduled continuations.")
             return 0
         for item in due_schedules:
+            stop_event = getattr(args, "stop_event", None)
+            if stop_event is not None and stop_event.is_set():
+                break
             mission = store.load_mission(item["mission_id"])
             if not mission:
                 print(f"{item['id']}: mission was deleted; skipping.")
                 continue
             provider_name = mission["provider"]
             provider_settings = settings.providers.get(provider_name)
+            saved_locality = str(mission["privacy"].get("locality", ""))
+            if getattr(args, "local_only", False) and (
+                saved_locality == "online" or (provider_settings is not None and provider_settings.locality != "local")
+            ):
+                continue
             if not provider_settings:
                 print(f"{item['id']}: provider {provider_name!r} is not configured; leaving pending.")
                 continue
@@ -673,7 +692,59 @@ def _scheduler_run_due(args: argparse.Namespace) -> int:
                 store.fail_mission_schedule(schedule["id"], schedule["claim_token"], f"{type(exc).__name__}: {str(exc)}")
                 print(f"{item['id']}: dispatch failed: {type(exc).__name__}: {str(exc)[:500]}", file=sys.stderr)
             processed += 1
-    print(f"Processed {processed} due scheduled continuation(s).")
+    if not getattr(args, "quiet", False) or processed:
+        print(f"Processed {processed} due scheduled continuation(s).")
+    return 0
+
+
+def _scheduler_watch(args: argparse.Namespace) -> int:
+    if type(args.interval_seconds) is not int or not 5 <= args.interval_seconds <= 3_600:
+        raise ValueError("--interval-seconds must be between 5 and 3600.")
+    if type(args.limit) is not int or not 1 <= args.limit <= 50:
+        raise ValueError("--limit must be between 1 and 50.")
+
+    dispatch_args = argparse.Namespace(
+        config=args.config,
+        limit=args.limit,
+        approve_cloud=False,
+        allow_web=False,
+        use_memory=False,
+        share_memory=False,
+        local_only=True,
+        quiet=True,
+    )
+    stop_event = Event()
+    dispatch_args.stop_event = stop_event
+    previous_sigint = signal.getsignal(signal.SIGINT)
+
+    def request_stop(_signal_number, _frame) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, request_stop)
+
+    def report_error(exc: Exception) -> None:
+        print(
+            f"Scheduler watch cycle failed ({type(exc).__name__}); it will retry after the next interval.",
+            file=sys.stderr,
+        )
+
+    print(
+        f"Watching for due local continuations every {args.interval_seconds} seconds. "
+        "Online missions stay queued for fresh interactive approval. Ctrl+C stops after the active mission returns."
+    )
+    try:
+        cycles = run_watch_loop(
+            lambda: _scheduler_run_due(dispatch_args),
+            stop_event,
+            args.interval_seconds,
+            report_error,
+        )
+    except KeyboardInterrupt:
+        print("Scheduler watch stopped.")
+        return 0
+    finally:
+        signal.signal(signal.SIGINT, previous_sigint)
+    print(f"Scheduler watch stopped after {cycles} poll cycle(s).")
     return 0
 
 

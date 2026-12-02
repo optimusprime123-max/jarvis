@@ -2161,6 +2161,21 @@ class StorageAndFileTests(unittest.TestCase):
                     self.store.deliver_mission_schedule(schedule_id, schedule_claim_token, mission_id, messages)
                     return MissionResult(mission_id, "scheduled turn ran", "completed", 1, 0, 0.01)
 
+            def run_one_watch_cycle(dispatch_due, _stop_event, interval_seconds, _on_error):
+                self.assertEqual(interval_seconds, 5)
+                dispatch_due()
+                return 1
+
+            output = StringIO()
+            with patch("jarvis.cli.MissionRunner", FakeRunner), patch(
+                "jarvis.cli.run_watch_loop", side_effect=run_one_watch_cycle
+            ), redirect_stdout(output):
+                status = main(["--config", str(config), "scheduler", "watch", "--interval-seconds", "5"])
+            self.assertEqual(status, 0)
+            self.assertIn("Online missions stay queued", output.getvalue())
+            self.assertNotIn("Continue online mission", output.getvalue())
+            self.assertEqual(FakeRunner.calls, [(mission_ids["local"], False)])
+
             output = StringIO()
             with patch("jarvis.cli.MissionRunner", FakeRunner), redirect_stdout(output):
                 status = main(["--config", str(config), "scheduler", "run-due"])

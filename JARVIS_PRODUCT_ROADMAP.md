@@ -93,7 +93,7 @@ This is a snapshot from source inspection on 2 December 2026. It is not a claim 
 
 | Area | Present foundation | Main gap before the product promise |
 |---|---|---|
-| Runtime and missions | Python 3.11+ kernel, CLI, SQLite state, bounded mission loop, durable plans/evidence, resume, scheduled continuation queue | No desktop mission-control surface or resident gateway; full real-provider path has not passed a live end-to-end check |
+| Runtime and missions | Python 3.11+ kernel, CLI, SQLite state, bounded mission loop, durable plans/evidence, resume, scheduled continuation queue, local-only resident schedule watch | No desktop mission-control surface or resident device gateway; full real-provider path has not passed a live end-to-end check |
 | Models | Normalized provider interface, versioned adapter-capability contract, OpenAI Responses/Chat, Anthropic, Gemini, native Ollama, OpenCode, and installable adapter entry points | Endpoint/model-level conformance coverage for tool calling, JSON/schema, context, vision, timeouts, cancellation, and usage remains incomplete; support varies by endpoint |
 | Privacy and recovery | Local-first profile, explicit online/file/desktop grants, Windows DPAPI for mission data, budgets, run locks, interruption handling | Live verification across actual providers, Windows desktop flows, upgrades, and fault conditions remains incomplete |
 | Files and knowledge | User-granted roots, incremental lexical index, bounded format extraction, provenance-bearing reads, guarded file operations and undo | No semantic/project graph, cross-mission memory, live file watchers, or unified file/web evidence search |
@@ -193,6 +193,8 @@ The smoke report now records Ollama's runtime version, end-to-end time, time to 
 ### 5. Add user-governed memory and durable missions
 
 **Purpose:** make Jarvis feel continuous across sessions while keeping remembered context inspectable and correctable.
+
+**Implemented schedule runner slice (2 December 2026):** `jarvis scheduler watch` polls the existing SQLite due queue with a bounded interval and uses its expiring claims and atomic delivery path. It dispatches only local-provider missions; online continuations remain pending until a fresh interactive approval, and the watch loop grants neither web nor memory access. This is a persistent foreground worker the user can keep running, not an auto-start service, remote approval surface, or calendar-rule engine.
 
 - Separate factual/project, preference, procedural, episodic, and mission-state memory; attach provenance, scope, confidence, and retention policy.
 - Provide inspect, correct, pin, forget, export, and delete controls before automatic memory extraction becomes broad.
