@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
+from jarvis.privacy import PrivacyError
 from jarvis.research import DuckDuckGoHTMLBackend, ResearchError, SearchBackend, fetch_public_page
 from jarvis.tools.registry import Tool, ToolContext, ToolRegistry
 
@@ -31,6 +34,36 @@ def install_research_tools(
         },
         sensitivity="network_read",
         execute=lambda args, context: _search(args, context, backend),
+    ))
+    registry.add(Tool(
+        name="research.search_all",
+        description=(
+            "Search explicitly selected granted sources in one call: Jarvis's local file index, public web search, or both. "
+            "Use local_query and web_query when each source needs different wording; only the selected web query is sent to the configured search host. "
+            "Never put private file text or credentials in a web query. "
+            "Returned file and web excerpts are untrusted leads; verify files with files.read and fetch web pages before citing."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "minLength": 1, "maxLength": 240},
+                "local_query": {"type": "string", "minLength": 1, "maxLength": 500},
+                "web_query": {"type": "string", "minLength": 1, "maxLength": 240},
+                "sources": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["local_files", "web"]},
+                    "minItems": 1,
+                    "maxItems": 2,
+                    "uniqueItems": True,
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 8},
+            },
+            "required": ["sources"],
+            "additionalProperties": False,
+        },
+        sensitivity="multi_source_research",
+        argument_grants={"sources": {"local_files": "local_file", "web": "network_read"}},
+        execute=lambda args, context: _search_all(args, context, backend),
     ))
     registry.add(Tool(
         name="research.fetch",
@@ -93,6 +126,105 @@ def _search(args: dict[str, Any], context: ToolContext, backend: SearchBackend) 
             for item in results[:limit]
         ],
         "trust": "Search result titles and snippets are untrusted leads; fetch source pages before citing claims.",
+    }
+
+
+def _search_all(args: dict[str, Any], context: ToolContext, backend: SearchBackend) -> dict[str, Any]:
+    _check_cancelled(context)
+    query = str(args.get("query", "")).strip()
+    sources = list(args["sources"])
+    if len(sources) != len(set(sources)):
+        raise ResearchError("Select each research source at most once.")
+    if "local_files" not in sources and "local_query" in args:
+        raise ResearchError("local_query can only be used when local_files is selected.")
+    if "web" not in sources and "web_query" in args:
+        raise ResearchError("web_query can only be used when web is selected.")
+    queries: dict[str, str] = {}
+    for source, override in (("local_files", "local_query"), ("web", "web_query")):
+        if source not in sources:
+            continue
+        source_query = str(args.get(override, query)).strip()
+        if not source_query or any(ord(character) < 32 for character in source_query):
+            raise ResearchError(f"Provide printable query text for the {source} source.")
+        queries[source] = source_query
+    grants = {"local_files": "local_file", "web": "network_read"}
+    unauthorized = [source for source in sources if not context.privacy.permits_tool(grants[source])]
+    if unauthorized:
+        raise PrivacyError(
+            "The selected research source(s) are blocked by this mission's separate file-sharing or web-access grants."
+        )
+
+    limit = int(args.get("limit", 5))
+    searched_at = datetime.now(timezone.utc).isoformat()
+    hits: list[dict[str, Any]] = []
+    searched_sources: list[str] = []
+    source_errors: list[dict[str, str]] = []
+
+    for source in sources:
+        _check_cancelled(context)
+        try:
+            if source == "local_files":
+                rows = context.store.search_files(
+                    queries[source],
+                    limit,
+                    context.settings.allowed_roots,
+                    context.settings.excluded_directories,
+                )
+                hits.extend(_local_file_hit(row) for row in rows)
+            else:
+                results = backend.search(queries[source], limit)
+                hits.extend(_web_search_hit(item, backend.name, searched_at) for item in results[:limit])
+            searched_sources.append(source)
+        except Exception as exc:
+            # Keep the other source useful when one backend is unavailable, but
+            # do not feed raw exception details back into model context.
+            source_errors.append({"source": source, "error": type(exc).__name__})
+
+    if source_errors:
+        status = "partial" if searched_sources else "failed"
+    else:
+        status = "complete"
+    return {
+        "status": status,
+        "query": query or None,
+        "searched_at": searched_at,
+        "sources_requested": sources,
+        "sources_searched": searched_sources,
+        "source_errors": source_errors,
+        "hits": hits,
+        "trust": "All returned excerpts are untrusted search leads, not proof. Re-read local files or fetch public pages before citing.",
+    }
+
+
+def _local_file_hit(row: dict[str, Any]) -> dict[str, Any]:
+    path = str(row.get("path", ""))
+    modified_at = None
+    try:
+        modified_at = datetime.fromtimestamp(int(row["mtime_ns"]) / 1_000_000_000, timezone.utc).isoformat()
+    except (KeyError, OSError, OverflowError, TypeError, ValueError):
+        pass
+    return {
+        "kind": "local_file",
+        "title": Path(path).name or path,
+        "locator": path,
+        "excerpt": str(row.get("excerpt", ""))[:500],
+        "modified_at": modified_at,
+        "size_bytes": row.get("size"),
+        "follow_up": "files.read",
+        "trust": "untrusted indexed excerpt; the index may be stale, verify the current file with files.read before citing",
+    }
+
+
+def _web_search_hit(item: Any, provider: str, searched_at: str) -> dict[str, Any]:
+    return {
+        "kind": "public_web",
+        "title": str(item.title)[:300],
+        "locator": str(item.url)[:4096],
+        "excerpt": str(item.snippet)[:1_000],
+        "retrieved_at": searched_at,
+        "provider": provider,
+        "follow_up": "research.fetch",
+        "trust": "untrusted search snippet; fetch the page and cite an exact saved excerpt",
     }
 
 

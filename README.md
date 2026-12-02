@@ -21,6 +21,8 @@ Desktop screenshots are stored as part of the local mission transcript. On Windo
 
 ## Web research and evidence
 
+`research.search_all` searches explicitly selected `local_files`, `web`, or both in one call. The runtime checks the local-file and web grants independently before searching. Use `local_query` and `web_query` when each source needs different wording; only the selected web query is sent to the public search host, never `local_query`. The tool does not attach file contents to that request, so keep the web query free of private file text. On online-model missions, file hits reach the model only when `--share-files` is granted. Indexed file excerpts may be stale and must be verified with `files.read`; web snippets are leads and must be fetched before citing.
+
 Web access is off by default, including for local-model missions. Grant it for one run with:
 
 ```powershell

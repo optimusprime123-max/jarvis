@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from copy import deepcopy
 from dataclasses import dataclass
 from threading import Event
 from typing import Any, Callable
@@ -38,14 +39,51 @@ class Tool:
     sensitivity: str
     execute: Callable[[dict[str, Any], ToolContext], Any]
     approval_required: bool = False
+    argument_grants: dict[str, dict[str, str]] | None = None
 
-    def provider_schema(self) -> dict[str, Any]:
+    def available_to(self, privacy: MissionPrivacy) -> bool:
+        """Expose a scoped tool when at least one declared source is granted."""
+        if self.argument_grants:
+            grants = {grant for choices in self.argument_grants.values() for grant in choices.values()}
+            return any(privacy.permits_tool(grant) for grant in grants)
+        return privacy.permits_tool(self.sensitivity)
+
+    def permits_arguments(self, arguments: dict[str, Any], privacy: MissionPrivacy) -> bool:
+        """Check the exact grants selected in an argument before execution."""
+        if not self.argument_grants:
+            return True
+        for argument_name, choices in self.argument_grants.items():
+            selected = arguments.get(argument_name, [])
+            values = selected if isinstance(selected, list) else [selected]
+            for value in values:
+                grant = choices.get(value)
+                if grant is None or not privacy.permits_tool(grant):
+                    return False
+        return True
+
+    def provider_schema(self, privacy: MissionPrivacy | None = None) -> dict[str, Any]:
+        parameters = self.parameters
+        if privacy is not None and self.argument_grants:
+            parameters = deepcopy(self.parameters)
+            properties = parameters.get("properties", {})
+            for argument_name, choices in self.argument_grants.items():
+                argument_schema = properties.get(argument_name)
+                if not isinstance(argument_schema, dict):
+                    continue
+                value_schema = argument_schema.get("items") if argument_schema.get("type") == "array" else argument_schema
+                if not isinstance(value_schema, dict):
+                    continue
+                granted_values = [value for value, grant in choices.items() if privacy.permits_tool(grant)]
+                declared_values = value_schema.get("enum")
+                if isinstance(declared_values, list):
+                    granted_values = [value for value in declared_values if value in granted_values]
+                value_schema["enum"] = granted_values
         return {
             "type": "function",
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.parameters,
+                "parameters": parameters,
             },
         }
 
@@ -61,9 +99,9 @@ class ToolRegistry:
 
     def schemas(self, privacy: MissionPrivacy) -> list[dict[str, Any]]:
         return [
-            tool.provider_schema()
+            tool.provider_schema(privacy)
             for tool in self._tools.values()
-            if privacy.permits_tool(tool.sensitivity)
+            if tool.available_to(privacy)
         ]
 
     def execute(
@@ -77,9 +115,11 @@ class ToolRegistry:
         tool = self._tools.get(name)
         if tool is None:
             raise ToolError(f"Unknown tool: {name}")
-        if not context.privacy.permits_tool(tool.sensitivity):
+        if not tool.available_to(context.privacy):
             raise PrivacyError(f"Tool {name} is blocked by this mission's data-sharing policy.")
         _validate_arguments(tool.parameters, arguments)
+        if not tool.permits_arguments(arguments, context.privacy):
+            raise PrivacyError(f"The requested source scope for {name} is blocked by this mission's data-sharing policy.")
         details = {"tool": name}
         if context.actor:
             details["actor"] = context.actor
