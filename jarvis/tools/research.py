@@ -13,6 +13,8 @@ from jarvis.tools.registry import Tool, ToolContext, ToolRegistry
 
 
 MAX_SOURCE_EXCERPT_CHARS = 8_000
+MAX_CLAIM_ASSESSMENT_EVIDENCE = 3
+MAX_CLAIM_ASSESSMENT_QUOTE_CHARS = 1_200
 
 
 def install_research_tools(
@@ -166,6 +168,41 @@ def install_research_tools(
         },
         sensitivity="mission_state",
         execute=_validate_citation,
+    ))
+    registry.add(Tool(
+        name="research.assess_claim",
+        description=(
+            "Validate up to three saved citation pointers, then request a bounded second-pass assessment from this mission's configured provider, "
+            "using only the exact cited excerpts. This sends one additional budgeted model request and exposes no tools or network access to the assessor. "
+            "The result is a model judgment, not proof; it can be unavailable or wrong."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "claim": {"type": "string", "minLength": 1, "maxLength": 1_000},
+                "evidence": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_CLAIM_ASSESSMENT_EVIDENCE,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "source_id": {"type": "integer", "minimum": 1},
+                            "content_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+                            "excerpt_start": {"type": "integer", "minimum": 0},
+                            "excerpt_end": {"type": "integer", "minimum": 1},
+                            "quote": {"type": "string", "minLength": 1, "maxLength": MAX_CLAIM_ASSESSMENT_QUOTE_CHARS},
+                        },
+                        "required": ["source_id", "content_sha256", "excerpt_start", "excerpt_end", "quote"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["claim", "evidence"],
+            "additionalProperties": False,
+        },
+        sensitivity="mission_state",
+        execute=_assess_claim,
     ))
 
 
@@ -491,6 +528,10 @@ def _read_source(args: dict[str, Any], context: ToolContext) -> dict[str, Any]:
 
 
 def _validate_citation(args: dict[str, Any], context: ToolContext) -> dict[str, Any]:
+    return _validate_citation_pointer(args, context)
+
+
+def _validate_citation_pointer(args: dict[str, Any], context: ToolContext) -> dict[str, Any]:
     claim = str(args["claim"]).strip()
     source_id = int(args["source_id"])
     source = context.store.get_research_source(context.mission_id, source_id)
@@ -499,6 +540,10 @@ def _validate_citation(args: dict[str, Any], context: ToolContext) -> dict[str, 
     source_type = source.get("source_type", "public_web")
     if source_type == "active_browser" and not context.privacy.permits_tool("desktop_state"):
         raise PrivacyError("This saved browser source requires the mission's desktop-sharing grant.")
+    if source_type == "local_file" and not context.privacy.permits_tool("local_file"):
+        raise PrivacyError("This saved file source requires the mission's file-sharing grant.")
+    if not isinstance(source_type, str) or source_type not in {"public_web", "active_browser", "local_file"}:
+        raise ResearchError("This citation source type is not supported for validation.")
 
     source_text = str(source["text"])
     stored_hash = str(source["content_sha256"])
@@ -543,6 +588,90 @@ def _validate_citation(args: dict[str, Any], context: ToolContext) -> dict[str, 
         "failure_reasons": failures,
         "claim_support_status": "not_assessed",
         "trust": "A valid citation binds this exact quote to this saved source; semantic support for the claim was not assessed.",
+    }
+
+
+def _assess_claim(args: dict[str, Any], context: ToolContext) -> dict[str, Any]:
+    claim = str(args["claim"]).strip()
+    evidence_args = list(args["evidence"])
+    citations = [
+        _validate_citation_pointer({"claim": claim, **item}, context)
+        for item in evidence_args
+    ]
+    invalid = [citation for citation in citations if not citation["citation_valid"]]
+    if invalid:
+        return {
+            "assessment_status": "not_assessed",
+            "claim_support_status": "not_assessed",
+            "citation_integrity": "invalid",
+            "evidence": citations,
+            "trust": "At least one citation pointer failed validation; no model assessment was requested.",
+        }
+
+    if context.claim_assessor is None:
+        return {
+            "assessment_status": "unavailable",
+            "claim_support_status": "not_assessed",
+            "citation_integrity": "valid",
+            "evidence": citations,
+            "unavailable_reason": "no_assessor_configured",
+            "trust": "Citation pointers are valid, but no model assessed whether the excerpts support the claim.",
+        }
+
+    bounded_evidence = [
+        {
+            "source_id": item["source_id"],
+            "source_type": item["source_type"],
+            "title": item["title"][:300],
+            "retrieved_at": item["retrieved_at"][:80],
+            "content_sha256": item["content_sha256"],
+            "excerpt_start": item["excerpt_start"],
+            "excerpt_end": item["excerpt_end"],
+            "quote": item["quote"],
+        }
+        for item in citations
+    ]
+    assessment = context.claim_assessor(claim, bounded_evidence)
+    if isinstance(assessment, dict) and assessment.get("assessment_status") == "unavailable":
+        return {
+            "assessment_status": "unavailable",
+            "claim_support_status": "not_assessed",
+            "citation_integrity": "valid",
+            "evidence": citations,
+            "unavailable_reason": str(assessment.get("unavailable_reason", "assessor_unavailable"))[:120],
+            "trust": "Citation pointers are valid, but the configured model did not assess semantic support.",
+        }
+    verdict = assessment.get("verdict") if isinstance(assessment, dict) else None
+    confidence = assessment.get("confidence") if isinstance(assessment, dict) else None
+    rationale = assessment.get("rationale") if isinstance(assessment, dict) else None
+    if not isinstance(verdict, str) or verdict not in {"supported", "contradicted", "mixed", "insufficient"}:
+        return {
+            "assessment_status": "unavailable",
+            "claim_support_status": "not_assessed",
+            "citation_integrity": "valid",
+            "evidence": citations,
+            "unavailable_reason": "invalid_assessor_output",
+            "trust": "The configured model did not return a usable assessment; semantic support remains unassessed.",
+        }
+    if not isinstance(confidence, str) or confidence not in {"low", "medium", "high"}:
+        confidence = "low"
+    if not isinstance(rationale, str):
+        rationale = "The model returned no explanation."
+    return {
+        "assessment_status": "model_assessed",
+        "claim_support_status": verdict,
+        "citation_integrity": "valid",
+        "evidence": citations,
+        "verdict": verdict,
+        "confidence": confidence,
+        "confidence_note": "Model-reported and not calibrated.",
+        "rationale": rationale[:600],
+        "assessor": {
+            "provider": str(assessment.get("provider", "configured provider"))[:120],
+            "model": str(assessment.get("model", "configured model"))[:160],
+            "method": "same_provider_second_pass",
+        },
+        "trust": "This is a second-pass model judgment based only on the validated excerpts, not proof of truth or entailment.",
     }
 
 

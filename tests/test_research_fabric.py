@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from jarvis.config import Settings
+from jarvis.config import ProviderSettings, Settings
+from jarvis.agent import MissionRunner
+from jarvis.models.base import ModelResponse, ProviderCapabilities
 from jarvis.privacy import MissionPrivacy, PrivacyError
 from jarvis.research import FetchedPage, ResearchError, SearchResult
 from jarvis.storage import StateStore
@@ -621,6 +623,219 @@ class ResearchFabricTests(unittest.TestCase):
                         context,
                         lambda *_: False,
                     )
+
+    def test_claim_assessor_receives_only_exact_validated_excerpts(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = self._settings(base / "data", ())
+            source_text = "Private omitted context. The release is planned for May. More private context."
+            quote = "The release is planned for May."
+            start = source_text.index(quote)
+            content_hash = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+            assessor_calls: list[tuple[str, list[dict[str, Any]]]] = []
+
+            def assess(claim: str, evidence: list[dict[str, Any]]) -> dict[str, Any]:
+                assessor_calls.append((claim, evidence))
+                return {
+                    "verdict": "supported",
+                    "confidence": "medium",
+                    "rationale": "The excerpt states the planned month directly.",
+                    "provider": "local",
+                    "model": "test-model",
+                }
+
+            with StateStore(settings.database_path) as store:
+                mission_id = store.create_mission("assess a material claim", "local", {"locality": "local"}, [])
+                source_id = store.add_research_source(mission_id, {
+                    "source_type": "public_web",
+                    "url": "https://example.com/roadmap",
+                    "title": "Roadmap",
+                    "retrieved_at": "2026-12-02T10:11:12Z",
+                    "content_sha256": content_hash,
+                    "text": source_text,
+                    "text_chars": len(source_text),
+                    "truncated": False,
+                    "trust": "untrusted_public_web_content",
+                })
+                context = ToolContext(settings, store, MissionPrivacy("local"), mission_id, claim_assessor=assess)
+                registry = ToolRegistry()
+                install_research_tools(registry, FakeSearchBackend())
+                result = registry.execute(
+                    "research.assess_claim",
+                    {
+                        "claim": "The release is planned for May.",
+                        "evidence": [{
+                            "source_id": source_id,
+                            "content_sha256": content_hash,
+                            "excerpt_start": start,
+                            "excerpt_end": start + len(quote),
+                            "quote": quote,
+                        }],
+                    },
+                    context,
+                    lambda *_: self.fail("A read-only evidence assessment must not ask for approval."),
+                )
+                context.claim_assessor = lambda *_: {"verdict": [], "confidence": {}, "rationale": "invalid"}
+                malformed = registry.execute(
+                    "research.assess_claim",
+                    {
+                        "claim": "The release is planned for May.",
+                        "evidence": [{
+                            "source_id": source_id,
+                            "content_sha256": content_hash,
+                            "excerpt_start": start,
+                            "excerpt_end": start + len(quote),
+                            "quote": quote,
+                        }],
+                    },
+                    context,
+                    lambda *_: False,
+                )
+
+            self.assertEqual(result["assessment_status"], "model_assessed")
+            self.assertEqual(result["claim_support_status"], "supported")
+            self.assertEqual(result["confidence_note"], "Model-reported and not calibrated.")
+            self.assertEqual(len(assessor_calls), 1)
+            self.assertEqual(assessor_calls[0][1][0]["quote"], quote)
+            self.assertNotIn("Private omitted context", str(assessor_calls[0][1]))
+            self.assertNotIn("More private context", str(assessor_calls[0][1]))
+            self.assertEqual(malformed["assessment_status"], "unavailable")
+            self.assertEqual(malformed["claim_support_status"], "not_assessed")
+
+    def test_claim_assessor_never_runs_on_invalid_or_private_browser_citations(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = self._settings(base / "data", ())
+            source_text = "Visible private account page"
+            content_hash = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+            calls: list[str] = []
+            with StateStore(settings.database_path) as store:
+                mission_id = store.create_mission("assess private page", "online", {"locality": "online"}, [])
+                source_id = store.add_research_source(mission_id, {
+                    "source_type": "active_browser",
+                    "url": "https://example.com/account",
+                    "title": "Visible page",
+                    "retrieved_at": "2026-12-02T10:11:12Z",
+                    "content_sha256": content_hash,
+                    "text": source_text,
+                    "text_chars": len(source_text),
+                    "truncated": False,
+                    "trust": "untrusted_active_browser_content",
+                })
+                context = ToolContext(
+                    settings,
+                    store,
+                    MissionPrivacy("online", prompt_approved_for_cloud=True),
+                    mission_id,
+                    claim_assessor=lambda *_: calls.append("called") or {},
+                )
+                registry = ToolRegistry()
+                install_research_tools(registry, FakeSearchBackend())
+                evidence = {
+                    "source_id": source_id,
+                    "content_sha256": content_hash,
+                    "excerpt_start": 0,
+                    "excerpt_end": len(source_text),
+                    "quote": source_text,
+                }
+                with self.assertRaises(PrivacyError):
+                    registry.execute(
+                        "research.assess_claim",
+                        {"claim": "Private page claim", "evidence": [evidence]},
+                        context,
+                        lambda *_: False,
+                    )
+                context.privacy = MissionPrivacy("local")
+                result = registry.execute(
+                    "research.assess_claim",
+                    {"claim": "Private page claim", "evidence": [{**evidence, "content_sha256": "f" * 64}]},
+                    context,
+                    lambda *_: False,
+                )
+
+            self.assertEqual(calls, [])
+            self.assertEqual(result["assessment_status"], "not_assessed")
+            self.assertEqual(result["citation_integrity"], "invalid")
+
+    def test_agent_assessment_uses_same_provider_without_tools_and_charges_budget(self) -> None:
+        class ReviewerProvider:
+            def __init__(self) -> None:
+                self.requests = []
+
+            def complete(self, request):
+                self.requests.append(request)
+                return ModelResponse(
+                    text='{"verdict":"supported","confidence":"medium","rationale":"The quote states the claim."}',
+                    usage={"input_tokens": 80, "output_tokens": 24},
+                )
+
+        class ProviderWithoutOutputLimit:
+            capabilities = ProviderCapabilities(protocol="unbounded-test", output_token_limit=False)
+
+            def complete(self, request):
+                raise AssertionError("Assessment must stop before using a provider without an output ceiling.")
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = self._settings(base / "data", ())
+            provider_settings = ProviderSettings("fake", "local", "http://local.test", "reviewer-model", "", context_window_tokens=4096)
+            provider = ReviewerProvider()
+            with StateStore(settings.database_path) as store:
+                mission_id = store.create_mission("check one claim", "local", {"locality": "local"}, [])
+                runner = MissionRunner(settings, store, "local", provider_settings, lambda *_: False, ToolRegistry(), provider)
+                quote = "Launch is in May."
+                result = runner._assess_research_claim(mission_id, MissionPrivacy("local"), "Launch is in May.", [{
+                    "source_id": 1,
+                    "source_type": "public_web",
+                    "title": "Roadmap",
+                    "retrieved_at": "2026-12-02T10:11:12Z",
+                    "content_sha256": "a" * 64,
+                    "excerpt_start": 0,
+                    "excerpt_end": len(quote),
+                    "quote": quote,
+                }])
+                budget = store.get_mission_model_budget(
+                    mission_id,
+                    settings.max_mission_model_tokens,
+                    settings.max_mission_model_requests,
+                )
+                unsupported_mission_id = store.create_mission(
+                    "check unsupported assessor", "local", {"locality": "local"}, []
+                )
+                unsupported_provider = ProviderWithoutOutputLimit()
+                unsupported_runner = MissionRunner(
+                    settings,
+                    store,
+                    "local",
+                    provider_settings,
+                    lambda *_: False,
+                    ToolRegistry(),
+                    unsupported_provider,
+                )
+                unsupported = unsupported_runner._assess_research_claim(
+                    unsupported_mission_id,
+                    MissionPrivacy("local"),
+                    "Launch is in May.",
+                    [{"quote": quote}],
+                )
+                unsupported_budget = store.get_mission_model_budget(
+                    unsupported_mission_id,
+                    settings.max_mission_model_tokens,
+                    settings.max_mission_model_requests,
+                )
+
+            self.assertEqual(result["verdict"], "supported")
+            self.assertEqual(result["provider"], "local")
+            self.assertEqual(result["model"], "reviewer-model")
+            self.assertEqual(len(provider.requests), 1)
+            self.assertEqual(provider.requests[0].tools, [])
+            prompt = " ".join(str(message.get("content", "")) for message in provider.requests[0].messages)
+            self.assertIn(quote, prompt)
+            self.assertNotIn("unquoted", prompt)
+            self.assertEqual(budget["requests"], 1)
+            self.assertEqual(budget["reserved_tokens"], 0)
+            self.assertEqual(unsupported["unavailable_reason"], "provider_output_limit_unsupported")
+            self.assertEqual(unsupported_budget["requests"], 0)
 
 
 if __name__ == "__main__":

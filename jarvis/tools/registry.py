@@ -29,6 +29,7 @@ class ToolContext:
     last_event_id: int | None = None
     cancellation_event: Event | None = None
     workspace_files: dict[str, str] | None = None
+    claim_assessor: Callable[[str, list[dict[str, Any]]], dict[str, Any]] | None = None
 
 
 @dataclass
