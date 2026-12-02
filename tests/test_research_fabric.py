@@ -525,6 +525,103 @@ class ResearchFabricTests(unittest.TestCase):
                         )
                     fetch.assert_not_called()
 
+    def test_citation_validator_checks_exact_hash_quote_and_character_offsets(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = self._settings(base / "data", ())
+            source_text = "Overview: Jarvis 🌱 keeps user data local by default."
+            quote = "Jarvis 🌱 keeps user data local"
+            start = source_text.index(quote)
+            end = start + len(quote)
+            content_hash = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+            with StateStore(settings.database_path) as store:
+                mission_id = store.create_mission("validate a source pointer", "local", {"locality": "local"}, [])
+                source_id = store.add_research_source(mission_id, {
+                    "source_type": "public_web",
+                    "url": "https://example.com/jarvis",
+                    "title": "Jarvis overview",
+                    "retrieved_at": "2026-12-02T10:11:12Z",
+                    "content_sha256": content_hash,
+                    "text": source_text,
+                    "text_chars": len(source_text),
+                    "truncated": False,
+                    "trust": "untrusted_public_web_content",
+                })
+                context = ToolContext(settings, store, MissionPrivacy("local"), mission_id)
+                registry = ToolRegistry()
+                install_research_tools(registry, FakeSearchBackend())
+                args = {
+                    "claim": "Jarvis keeps user data local by default.",
+                    "source_id": source_id,
+                    "content_sha256": content_hash,
+                    "excerpt_start": start,
+                    "excerpt_end": end,
+                    "quote": quote,
+                }
+                valid = registry.execute(
+                    "research.validate_citation",
+                    args,
+                    context,
+                    lambda *_: self.fail("Citation checking must not ask for action approval."),
+                )
+                self.assertTrue(valid["citation_valid"])
+                self.assertEqual(valid["quote"], quote)
+                self.assertEqual(valid["excerpt_start"], start)
+                self.assertEqual(valid["excerpt_end"], end)
+                self.assertEqual(valid["claim_support_status"], "not_assessed")
+
+                invalid = registry.execute(
+                    "research.validate_citation",
+                    {**args, "content_sha256": "f" * 64, "quote": "a fabricated quote"},
+                    context,
+                    lambda *_: self.fail("Citation checking must not ask for action approval."),
+                )
+                self.assertFalse(invalid["citation_valid"])
+                self.assertEqual(
+                    set(invalid["failure_reasons"]),
+                    {"content_hash_mismatch", "quote_does_not_match_saved_offsets"},
+                )
+                self.assertIsNone(invalid["quote"])
+                self.assertEqual(invalid["claim_support_status"], "not_assessed")
+
+    def test_citation_validator_keeps_browser_evidence_behind_desktop_grant(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = self._settings(base / "data", ())
+            text = "Visible private account page"
+            content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            with StateStore(settings.database_path) as store:
+                mission_id = store.create_mission("validate private browser citation", "online", {"locality": "online"}, [])
+                source_id = store.add_research_source(mission_id, {
+                    "source_type": "active_browser",
+                    "url": "https://example.com/account",
+                    "title": "Visible page on example.com",
+                    "retrieved_at": "2026-12-02T10:11:12Z",
+                    "content_sha256": content_hash,
+                    "text": text,
+                    "text_chars": len(text),
+                    "truncated": False,
+                    "trust": "untrusted_active_browser_content",
+                })
+                privacy = MissionPrivacy("online", prompt_approved_for_cloud=True)
+                context = ToolContext(settings, store, privacy, mission_id)
+                registry = ToolRegistry()
+                install_research_tools(registry, FakeSearchBackend())
+                with self.assertRaises(PrivacyError):
+                    registry.execute(
+                        "research.validate_citation",
+                        {
+                            "claim": "private data",
+                            "source_id": source_id,
+                            "content_sha256": content_hash,
+                            "excerpt_start": 0,
+                            "excerpt_end": len(text),
+                            "quote": text,
+                        },
+                        context,
+                        lambda *_: False,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

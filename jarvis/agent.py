@@ -21,6 +21,7 @@ SYSTEM_PROMPT += " Cross-mission memory is available only under the current run'
 SYSTEM_PROMPT += " When useful, use research.search_all with only the granted local_files and/or web sources; each selected source is checked against its separate grant. Local file hits are indexed leads and must be verified with files.read; web snippets are leads and must be fetched. Never put local file contents, credentials, or unrelated personal details in a web query."
 SYSTEM_PROMPT += " When local and public searches need different wording, provide local_query and web_query separately; only the selected web query is transmitted to the search host, never local_query."
 SYSTEM_PROMPT += " When a research claim depends on current public-web evidence, use research.refresh_source under the current web grant. If it reports changed text, cite and re-check the new linked source version; a matching extracted-text hash is not proof of claim support or unchanged raw HTML."
+SYSTEM_PROMPT += " For material research citations, use research.validate_citation with the saved source ID, its content hash, exact quote, and character offsets. Fix citations that fail. This validates source linkage only: claim_support_status remains not_assessed, so do not describe a valid quote pointer as semantic proof that the source entails the claim."
 
 
 @dataclass(frozen=True)
