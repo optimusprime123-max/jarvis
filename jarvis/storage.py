@@ -1498,7 +1498,7 @@ class StateStore:
             ).fetchone()[0]
             if int(count) >= MAX_RESEARCH_SOURCES_PER_MISSION:
                 raise StorageError(
-                    f"A mission can save at most {MAX_RESEARCH_SOURCES_PER_MISSION} web sources."
+                    f"A mission can save at most {MAX_RESEARCH_SOURCES_PER_MISSION} research sources."
                 )
             cursor = self._db.execute(
                 "INSERT INTO research_sources(mission_id, retrieved_at, content_sha256, payload) VALUES (?, ?, ?, ?)",
@@ -1511,7 +1511,7 @@ class StateStore:
             raise ValueError("A research source query requires a mission ID.")
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise ValueError("Research source limit must be an integer.")
-        bounded_limit = max(1, min(limit, 50))
+        bounded_limit = max(1, min(limit, MAX_RESEARCH_SOURCES_PER_MISSION))
         with self._lock:
             rows = self._db.execute(
                 "SELECT id, retrieved_at, content_sha256, payload FROM research_sources "
