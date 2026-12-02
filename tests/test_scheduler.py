@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import argparse
+from contextlib import redirect_stdout
+from io import StringIO
 import unittest
+from unittest.mock import patch
 
+import jarvis.cli as cli_module
 from jarvis.scheduler import run_watch_loop
 
 
@@ -23,6 +28,22 @@ class FakeStopEvent:
 
 
 class SchedulerWatchTests(unittest.TestCase):
+    def test_scheduler_watch_dispatches_due_missions_and_folder_triggers(self) -> None:
+        args = argparse.Namespace(config=None, interval_seconds=5, limit=10)
+
+        def run_one_cycle(dispatch, _stop_event, _interval, _report):
+            dispatch()
+            return 1
+
+        with patch("jarvis.cli._scheduler_run_due") as run_missions, patch(
+            "jarvis.cli._scheduler_run_folder_watches"
+        ) as run_folders, patch("jarvis.cli.run_watch_loop", side_effect=run_one_cycle):
+            with redirect_stdout(StringIO()):
+                self.assertEqual(cli_module._scheduler_watch(args), 0)
+
+        run_missions.assert_called_once()
+        run_folders.assert_called_once()
+
     def test_watch_retries_failed_poll_and_waits_between_cycles(self) -> None:
         stop_event = FakeStopEvent()
         dispatches: list[int] = []

@@ -17,12 +17,13 @@ from typing import Any
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 MAX_RESEARCH_SOURCES_PER_MISSION = 100
 MAX_RESEARCH_SOURCE_TEXT_CHARS = 32_000
 MAX_USER_MEMORIES = 500
 MAX_USER_MEMORY_CONTENT_CHARS = 4_000
 MAX_USER_MEMORY_TAGS = 8
+MAX_FOLDER_WATCH_FILES = 5_000
 _USER_MEMORY_SECRET_RE = re.compile(
     r"(?i)(-----BEGIN [A-Z ]*PRIVATE KEY-----|"
     r"\b(?:api[_ -]?key|access[_ -]?token|auth(?:orization)?|credential|client[_ -]?secret|cookie|"
@@ -258,6 +259,25 @@ class StateStore:
                 CREATE INDEX IF NOT EXISTS mission_schedules_due_idx ON mission_schedules(status, due_at);
                 CREATE UNIQUE INDEX IF NOT EXISTS mission_schedules_active_mission_idx
                     ON mission_schedules(mission_id) WHERE status IN ('pending', 'running');
+                CREATE TABLE IF NOT EXISTS folder_watches (
+                    id TEXT PRIMARY KEY,
+                    source_mission_id TEXT REFERENCES missions(id) ON DELETE SET NULL,
+                    status TEXT NOT NULL CHECK(status IN ('active', 'paused')),
+                    config BLOB NOT NULL,
+                    snapshot BLOB NOT NULL,
+                    pending_changes BLOB,
+                    pending_batch_id TEXT,
+                    next_scan_at TEXT NOT NULL,
+                    claim_token TEXT,
+                    lease_until TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+                    last_error BLOB,
+                    last_mission_id TEXT REFERENCES missions(id) ON DELETE SET NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS folder_watches_due_idx
+                    ON folder_watches(status, next_scan_at);
                 CREATE TABLE IF NOT EXISTS mission_model_calls (
                     id TEXT PRIMARY KEY,
                     mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
@@ -375,6 +395,9 @@ class StateStore:
             if current_version < 10:
                 # v10 adds a unique, durable lifecycle for approval-gated tool effects.
                 self._db.execute("PRAGMA user_version = 10")
+            if current_version < 11:
+                # v11 adds encrypted opt-in folder change triggers.
+                self._db.execute("PRAGMA user_version = 11")
 
     def create_mission(
         self,
@@ -1618,6 +1641,229 @@ class StateStore:
                 )
         return cursor.rowcount == 1
 
+    def create_folder_watch(
+        self,
+        folder: str,
+        provider_name: str,
+        objective: str,
+        interval_seconds: int,
+        snapshot: dict[str, Any],
+        *,
+        source_mission_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(folder, str) or len(folder) > 4096 or "\x00" in folder or not Path(folder).is_absolute():
+            raise ValueError("A watched folder must be an absolute path.")
+        if not isinstance(provider_name, str) or not provider_name.strip() or len(provider_name) > 80:
+            raise ValueError("A configured local provider name is required.")
+        if not isinstance(objective, str) or not 1 <= len(objective.strip()) <= 1000:
+            raise ValueError("A folder-watch objective must contain 1 to 1000 characters.")
+        if type(interval_seconds) is not int or not 60 <= interval_seconds <= 3600:
+            raise ValueError("Folder-watch intervals must be between 60 and 3600 seconds.")
+        _validate_folder_watch_snapshot(snapshot)
+        with self._lock, self._db:
+            total = int(self._db.execute("SELECT COUNT(*) FROM folder_watches").fetchone()[0])
+            count = int(self._db.execute("SELECT COUNT(*) FROM folder_watches WHERE status='active'").fetchone()[0])
+            if total >= 100:
+                raise StorageError("Jarvis supports at most 100 saved folder watches.")
+            if count >= 25:
+                raise StorageError("Jarvis supports at most 25 active folder watches.")
+            normalized_folder = os.path.normcase(os.path.abspath(folder))
+            for existing in self._db.execute("SELECT id, config FROM folder_watches"):
+                existing_config = json.loads(self._cipher.unprotect(existing["config"]).decode("utf-8"))
+                if os.path.normcase(os.path.abspath(str(existing_config.get("folder", "")))) == normalized_folder:
+                    raise StorageError(
+                        f"Folder {folder!r} already has a saved trigger ({existing['id']}); resume or remove that trigger first."
+                    )
+            watch_id = uuid4().hex[:12]
+            now = datetime.now(timezone.utc)
+            now_text = now.replace(microsecond=0).isoformat(timespec="seconds")
+            due_text = (now + timedelta(seconds=interval_seconds)).replace(microsecond=0).isoformat(timespec="seconds")
+            config = {"folder": str(Path(folder)), "provider_name": provider_name.strip(), "objective": objective.strip(), "interval_seconds": interval_seconds}
+            self._db.execute(
+                "INSERT INTO folder_watches(id, source_mission_id, status, config, snapshot, next_scan_at, created_at, updated_at) "
+                "VALUES (?, ?, 'active', ?, ?, ?, ?, ?)",
+                (watch_id, source_mission_id, self._cipher.protect(_json_bytes(config)), self._cipher.protect(_json_bytes(snapshot)), due_text, now_text, now_text),
+            )
+            row = self._db.execute("SELECT * FROM folder_watches WHERE id=?", (watch_id,)).fetchone()
+            return self._folder_watch_record(row)
+
+    def list_folder_watches(self, limit: int = 100) -> list[dict[str, Any]]:
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Folder-watch limit must be between 1 and 100.")
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM folder_watches ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [self._folder_watch_record(row, include_state=False) for row in rows]
+
+    def set_folder_watch_status(self, watch_id: str, status: str) -> bool:
+        if status not in {"active", "paused"}:
+            raise ValueError("Folder-watch status must be active or paused.")
+        with self._lock, self._db:
+            row = self._db.execute("SELECT config FROM folder_watches WHERE id=?", (watch_id,)).fetchone()
+            if not row:
+                return False
+            now = _utc_now()
+            next_scan = now if status == "active" else self._db.execute(
+                "SELECT next_scan_at FROM folder_watches WHERE id=?", (watch_id,)
+            ).fetchone()["next_scan_at"]
+            self._db.execute(
+                "UPDATE folder_watches SET status=?, next_scan_at=?, attempts=CASE WHEN ?='active' THEN 0 ELSE attempts END, "
+                "last_error=NULL, updated_at=? WHERE id=?",
+                (status, next_scan, status, now, watch_id),
+            )
+            return True
+
+    def delete_folder_watch(self, watch_id: str) -> bool:
+        with self._lock, self._db:
+            cursor = self._db.execute("DELETE FROM folder_watches WHERE id=?", (watch_id,))
+            return cursor.rowcount == 1
+
+    def claim_due_folder_watches(
+        self,
+        *,
+        now: str | None = None,
+        limit: int = 10,
+        lease_seconds: int = 3600,
+    ) -> list[dict[str, Any]]:
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("Folder-watch claim limit must be between 1 and 50.")
+        if type(lease_seconds) is not int or not 60 <= lease_seconds <= 7200:
+            raise ValueError("Folder-watch lease must be between 60 and 7200 seconds.")
+        current = _normalize_utc_timestamp(now) if now else _utc_now()
+        current_dt = _parse_schedule_time(current)
+        lease_until = (current_dt + timedelta(seconds=lease_seconds)).replace(microsecond=0).isoformat(timespec="seconds")
+        claimed: list[dict[str, Any]] = []
+        with self._lock, self._db:
+            rows = self._db.execute(
+                "SELECT * FROM folder_watches WHERE status='active' AND "
+                "next_scan_at<=? AND (lease_until IS NULL OR lease_until<=?) "
+                "ORDER BY next_scan_at, created_at LIMIT ?",
+                (current, current, limit),
+            ).fetchall()
+            for row in rows:
+                token = uuid4().hex
+                cursor = self._db.execute(
+                    "UPDATE folder_watches SET claim_token=?, lease_until=?, updated_at=? "
+                    "WHERE id=? AND status='active' AND (lease_until IS NULL OR lease_until<=?)",
+                    (token, lease_until, current, row["id"], current),
+                )
+                if cursor.rowcount != 1:
+                    continue
+                fresh = self._db.execute("SELECT * FROM folder_watches WHERE id=?", (row["id"],)).fetchone()
+                item = self._folder_watch_record(fresh)
+                item["claim_token"] = token
+                claimed.append(item)
+        return claimed
+
+    def save_folder_watch_scan(
+        self,
+        watch_id: str,
+        claim_token: str,
+        snapshot: dict[str, Any],
+        changes: list[dict[str, str]],
+        next_scan_at: str,
+    ) -> dict[str, Any] | None:
+        _validate_folder_watch_snapshot(snapshot)
+        if not isinstance(changes, list) or len(changes) > MAX_FOLDER_WATCH_FILES * 2:
+            raise ValueError("Folder-watch changes exceed the bounded scan limit.")
+        for item in changes:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("path"), str)
+                or len(item["path"]) > 255
+                or item.get("kind") not in {"added", "modified", "deleted"}
+            ):
+                raise ValueError("Folder-watch changes must contain a direct file name and a supported change kind.")
+        due = _normalize_schedule_due_at(next_scan_at)
+        with self._lock, self._db:
+            row = self._db.execute(
+                "SELECT * FROM folder_watches WHERE id=? AND claim_token=?", (watch_id, claim_token)
+            ).fetchone()
+            if not row:
+                return None
+            if row["status"] != "active":
+                return {"paused": True}
+            pending = None
+            if row["pending_changes"] is not None:
+                pending = json.loads(self._cipher.unprotect(row["pending_changes"]).decode("utf-8"))
+            merged = _merge_folder_watch_changes(pending, changes)
+            batch_id = pending.get("batch_id") if pending else None
+            if merged["changes"] and not batch_id:
+                batch_id = uuid4().hex[:12]
+            payload = {"batch_id": batch_id, **merged} if merged["changes"] else None
+            now = _utc_now()
+            cursor = self._db.execute(
+                "UPDATE folder_watches SET snapshot=?, pending_changes=?, pending_batch_id=?, next_scan_at=?, "
+                "last_error=NULL, attempts=CASE WHEN ? IS NULL THEN 0 ELSE attempts END, updated_at=? "
+                "WHERE id=? AND claim_token=? AND status='active'",
+                (
+                    self._cipher.protect(_json_bytes(snapshot)),
+                    self._cipher.protect(_json_bytes(payload)) if payload else None,
+                    batch_id if payload else None,
+                    due,
+                    1 if payload else None,
+                    now,
+                    watch_id,
+                    claim_token,
+                ),
+            )
+            if cursor.rowcount != 1:
+                return {"paused": True}
+            return {"batch_id": batch_id, **merged} if payload else None
+
+    def finish_folder_watch(
+        self,
+        watch_id: str,
+        claim_token: str,
+        *,
+        mission_id: str | None = None,
+        error: str | None = None,
+    ) -> bool:
+        with self._lock, self._db:
+            row = self._db.execute(
+                "SELECT attempts, config, status FROM folder_watches WHERE id=? AND claim_token=?",
+                (watch_id, claim_token),
+            ).fetchone()
+            if not row:
+                return False
+            now_dt = datetime.now(timezone.utc)
+            now = now_dt.replace(microsecond=0).isoformat(timespec="seconds")
+            config = json.loads(self._cipher.unprotect(row["config"]).decode("utf-8"))
+            due = (now_dt + timedelta(seconds=int(config["interval_seconds"]) if error is None else min(300, int(config["interval_seconds"])))).replace(microsecond=0).isoformat(timespec="seconds")
+            if error is None:
+                self._db.execute(
+                    "UPDATE folder_watches SET pending_changes=NULL, pending_batch_id=NULL, attempts=0, last_error=NULL, "
+                    "last_mission_id=COALESCE(?, last_mission_id), claim_token=NULL, lease_until=NULL, next_scan_at=?, updated_at=? "
+                    "WHERE id=? AND claim_token=?",
+                    (mission_id, due, now, watch_id, claim_token),
+                )
+            else:
+                attempts = int(row["attempts"]) + 1
+                status = "paused" if attempts >= 5 else row["status"]
+                protected_error = self._cipher.protect(_json_bytes(str(error)[:1000]))
+                self._db.execute(
+                    "UPDATE folder_watches SET attempts=?, status=?, last_error=?, claim_token=NULL, lease_until=NULL, "
+                    "last_mission_id=COALESCE(?, last_mission_id), next_scan_at=?, updated_at=? WHERE id=? AND claim_token=?",
+                    (attempts, status, protected_error, mission_id, due, now, watch_id, claim_token),
+                )
+            return True
+
+    def _folder_watch_record(self, row: sqlite3.Row, *, include_state: bool = True) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "id": str(row["id"]),
+            "source_mission_id": row["source_mission_id"],
+            "status": str(row["status"]),
+            "config": json.loads(self._cipher.unprotect(row["config"]).decode("utf-8")),
+            "next_scan_at": str(row["next_scan_at"]),
+            "attempts": int(row["attempts"]),
+            "last_mission_id": row["last_mission_id"],
+            "last_error": json.loads(self._cipher.unprotect(row["last_error"]).decode("utf-8")) if row["last_error"] else None,
+        }
+        if include_state:
+            result["snapshot"] = json.loads(self._cipher.unprotect(row["snapshot"]).decode("utf-8"))
+            result["pending"] = json.loads(self._cipher.unprotect(row["pending_changes"]).decode("utf-8")) if row["pending_changes"] else None
+            result["claim_token"] = row["claim_token"]
+        return result
+
     def delete_user_memory(self, memory_id: int, expected_revision: int | None = None) -> bool:
         if isinstance(memory_id, bool) or not isinstance(memory_id, int) or memory_id < 1:
             raise ValueError("Memory ID must be a positive integer.")
@@ -2352,6 +2598,62 @@ def _validate_acyclic_plan(steps: list[dict[str, Any]]) -> None:
 
 def _json_bytes(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _merge_folder_watch_changes(
+    pending: dict[str, Any] | None,
+    incoming: list[dict[str, str]],
+    *,
+    maximum: int = 250,
+) -> dict[str, Any]:
+    previous = pending.get("changes", []) if isinstance(pending, dict) else []
+    statuses: dict[str, str] = {}
+    for item in previous:
+        if isinstance(item, dict) and isinstance(item.get("path"), str) and item.get("kind") in {"added", "modified", "deleted"}:
+            statuses[item["path"]] = item["kind"]
+    for item in incoming:
+        path = item.get("path")
+        kind = item.get("kind")
+        if not isinstance(path, str) or kind not in {"added", "modified", "deleted"}:
+            continue
+        old = statuses.get(path)
+        if old == "added" and kind == "deleted":
+            statuses.pop(path, None)
+        elif old == "deleted" and kind == "added":
+            statuses[path] = "modified"
+        elif old == "added":
+            statuses[path] = "added"
+        else:
+            statuses[path] = kind
+    ordered = [{"path": path, "kind": statuses[path]} for path in sorted(statuses, key=str.casefold)]
+    omitted_before = int(pending.get("omitted_count", 0)) if isinstance(pending, dict) else 0
+    omitted_now = max(0, len(ordered) - maximum)
+    return {
+        "changes": ordered[:maximum],
+        "omitted_count": omitted_before + omitted_now,
+    }
+
+
+def _validate_folder_watch_snapshot(snapshot: Any) -> None:
+    if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
+        raise ValueError("A supported folder snapshot is required.")
+    files = snapshot.get("files")
+    if not isinstance(files, dict) or len(files) > MAX_FOLDER_WATCH_FILES:
+        raise ValueError(f"Folder snapshots must contain at most {MAX_FOLDER_WATCH_FILES} direct files.")
+    for name, metadata in files.items():
+        if (
+            not isinstance(name, str)
+            or not name
+            or len(name) > 255
+            or name in {".", ".."}
+            or "/" in name
+            or "\\" in name
+            or not isinstance(metadata, dict)
+            or type(metadata.get("size_bytes")) is not int
+            or metadata["size_bytes"] < 0
+            or type(metadata.get("modified_ns")) is not int
+        ):
+            raise ValueError("Folder snapshots must contain valid direct-file metadata.")
 
 
 def _messages_for_storage(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

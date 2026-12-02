@@ -20,6 +20,7 @@ from jarvis.memory import search_user_memories
 from jarvis.privacy import PrivacyError
 from jarvis.scheduler import run_watch_loop
 from jarvis.storage import MissionRunBusyError, StateStore
+from jarvis.folder_watches import capture_folder_snapshot, process_due_folder_watches, validate_watch_folder
 from jarvis.tools.registry import Tool
 from jarvis.tools.files import index_roots
 
@@ -149,6 +150,30 @@ def build_parser() -> argparse.ArgumentParser:
     schedule_cancel = schedule_actions.add_parser("cancel", help="Cancel one pending continuation")
     schedule_cancel.add_argument("schedule_id")
     schedule_cancel.set_defaults(handler=_scheduler_cancel)
+
+    triggers = sub.add_parser("triggers", help="Manage opt-in event triggers")
+    trigger_kinds = triggers.add_subparsers(dest="trigger_kind", required=True)
+    folder_trigger = trigger_kinds.add_parser("folder", help="Watch one granted folder for direct file changes")
+    folder_actions = folder_trigger.add_subparsers(dest="folder_action", required=True)
+    folder_add = folder_actions.add_parser("add", help="Add a local-only read-only folder review trigger")
+    folder_add.add_argument("path", type=Path)
+    folder_add.add_argument("--provider", help="Configured local provider; defaults to the config's local default provider")
+    folder_add.add_argument("--objective", required=True, help="What Jarvis should review when files change")
+    folder_add.add_argument("--interval-seconds", type=int, default=300, help="Polling interval (60-3600 seconds)")
+    folder_add.set_defaults(handler=_folder_trigger_add)
+    folder_actions.add_parser("list", help="List saved folder triggers").set_defaults(handler=_folder_trigger_list)
+    folder_pause = folder_actions.add_parser("pause", help="Pause a folder trigger")
+    folder_pause.add_argument("watch_id")
+    folder_pause.set_defaults(handler=_folder_trigger_pause)
+    folder_resume = folder_actions.add_parser("resume", help="Resume a folder trigger and scan immediately")
+    folder_resume.add_argument("watch_id")
+    folder_resume.set_defaults(handler=_folder_trigger_resume)
+    folder_remove = folder_actions.add_parser("remove", help="Remove a folder trigger")
+    folder_remove.add_argument("watch_id")
+    folder_remove.set_defaults(handler=_folder_trigger_remove)
+    folder_due = folder_actions.add_parser("run-due", help="Run due folder reviews once using local read-only access")
+    folder_due.add_argument("--limit", type=int, default=10)
+    folder_due.set_defaults(handler=_folder_trigger_run_due)
 
     resume = sub.add_parser("resume", help="Continue a saved mission")
     resume.add_argument("mission_id")
@@ -580,6 +605,114 @@ def _mission_delete(args: argparse.Namespace) -> int:
     return 0
 
 
+def _folder_trigger_add(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    provider_name = args.provider or settings.default_provider
+    provider_settings = settings.providers.get(provider_name)
+    if provider_settings is None or provider_settings.locality != "local":
+        raise PrivacyError("Folder triggers require a configured local provider. Select one with --provider.")
+    if type(args.interval_seconds) is not int or not 60 <= args.interval_seconds <= 3_600:
+        raise ValueError("--interval-seconds must be between 60 and 3600.")
+    folder = validate_watch_folder(args.path, settings)
+    snapshot = capture_folder_snapshot(folder)
+    with StateStore(settings.database_path) as store:
+        watch = store.create_folder_watch(
+            str(folder), provider_name, args.objective, args.interval_seconds, snapshot
+        )
+    print(f"Added local folder trigger {watch['id']} for {folder}.")
+    print(f"Objective: {args.objective}")
+    print(f"Scans direct regular files every {args.interval_seconds} seconds; baseline contains {len(snapshot['files'])} file(s).")
+    print("It starts only while `jarvis scheduler watch` or the optional local-only autostart watcher is running.")
+    print("Triggered missions use the selected local model and read-only folder listing/file reading. No web, memory, desktop, commands, or write tools are available.")
+    return 0
+
+
+def _folder_trigger_list(_args: argparse.Namespace) -> int:
+    settings = _settings(_args)
+    with StateStore(settings.database_path) as store:
+        watches = store.list_folder_watches()
+        if not watches:
+            print("No saved folder triggers.")
+            return 0
+        for watch in watches:
+            config = watch["config"]
+            error = f" error={json.dumps(watch['last_error'], ensure_ascii=False)}" if watch.get("last_error") else ""
+            last_mission = f" last_mission={watch['last_mission_id']}" if watch.get("last_mission_id") else ""
+            last_result = ""
+            if watch.get("last_mission_id"):
+                mission = store.load_mission(str(watch["last_mission_id"]))
+                if mission:
+                    final_text = next(
+                        (str(message.get("content", "")).strip() for message in reversed(mission["messages"])
+                         if message.get("role") == "assistant" and isinstance(message.get("content"), str) and message.get("content", "").strip()),
+                        "",
+                    )
+                    if final_text:
+                        last_result = f" result={json.dumps(final_text[:600], ensure_ascii=False)}"
+            print(
+                f"{watch['id']}  {watch['status']:6}  next_scan={watch['next_scan_at']}  "
+                f"provider={config['provider_name']} folder={json.dumps(config['folder'], ensure_ascii=False)} "
+                f"objective={json.dumps(config['objective'], ensure_ascii=False)}{last_mission}{last_result}{error}"
+            )
+    return 0
+
+
+def _folder_trigger_status(args: argparse.Namespace, status: str) -> int:
+    settings = _settings(args)
+    with StateStore(settings.database_path) as store:
+        changed = store.set_folder_watch_status(args.watch_id, status)
+    if not changed:
+        raise ValueError(f"Folder trigger {args.watch_id!r} was not found.")
+    note = " An already claimed review may finish." if status == "paused" else " The next scan is scheduled now."
+    print(f"Folder trigger {args.watch_id} is {status}.{note}")
+    return 0
+
+
+def _folder_trigger_pause(args: argparse.Namespace) -> int:
+    return _folder_trigger_status(args, "paused")
+
+
+def _folder_trigger_resume(args: argparse.Namespace) -> int:
+    return _folder_trigger_status(args, "active")
+
+
+def _folder_trigger_remove(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    with StateStore(settings.database_path) as store:
+        removed = store.delete_folder_watch(args.watch_id)
+    if not removed:
+        raise ValueError(f"Folder trigger {args.watch_id!r} was not found.")
+    print(f"Removed folder trigger {args.watch_id}. A review already running may finish; future scans are stopped.")
+    return 0
+
+
+def _folder_trigger_run_due(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    with StateStore(settings.database_path) as store:
+        outcomes = process_due_folder_watches(settings, store, limit=args.limit, report=print)
+    if not outcomes:
+        print("No folder triggers are due.")
+    else:
+        print(f"Processed {len(outcomes)} due folder trigger(s).")
+    return 0
+
+
+def _scheduler_run_folder_watches(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    quiet = bool(getattr(args, "quiet", False))
+    with StateStore(settings.database_path) as store:
+        outcomes = process_due_folder_watches(
+            settings,
+            store,
+            limit=args.limit,
+            stop_event=getattr(args, "stop_event", None),
+            report=print,
+        )
+    if outcomes and not quiet:
+        print(f"Processed {len(outcomes)} due folder trigger(s).")
+    return 0
+
+
 def _scheduler_list(args: argparse.Namespace) -> int:
     settings = _settings(args)
     with StateStore(settings.database_path) as store:
@@ -735,12 +868,18 @@ def _scheduler_watch(args: argparse.Namespace) -> int:
         )
 
     print(
-        f"Watching for due local continuations every {args.interval_seconds} seconds. "
-        "Online missions stay queued for fresh interactive approval. Ctrl+C stops after the active mission returns."
+        f"Watching for due local continuations and folder triggers every {args.interval_seconds} seconds. "
+        "Folder-trigger missions use only local models and read-only tools. Online missions stay queued for fresh interactive approval. "
+        "Ctrl+C stops after the active mission returns."
     )
+
+    def dispatch_local_work() -> None:
+        _scheduler_run_due(dispatch_args)
+        _scheduler_run_folder_watches(dispatch_args)
+
     try:
         cycles = run_watch_loop(
-            lambda: _scheduler_run_due(dispatch_args),
+            dispatch_local_work,
             stop_event,
             args.interval_seconds,
             report_error,

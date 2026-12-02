@@ -2250,7 +2250,7 @@ class StorageAndFileTests(unittest.TestCase):
                     {"id": "finish", "title": "Finish", "success_condition": "Summary is delivered"},
                 ])
                 self.assertEqual(revised["revision"], 2)
-                self.assertEqual(SCHEMA_VERSION, 10)
+                self.assertEqual(SCHEMA_VERSION, 11)
 
             with StateStore(settings.database_path) as store:
                 loaded = store.load_mission(mission_id)
@@ -2625,7 +2625,7 @@ os._exit(0)
                 store._db.execute("PRAGMA user_version = 6")
 
             with StateStore(database) as store:
-                self.assertEqual(store._db.execute("PRAGMA user_version").fetchone()[0], 10)
+                self.assertEqual(store._db.execute("PRAGMA user_version").fetchone()[0], 11)
                 migrated = store.list_mission_schedules(include_instruction=True)[0]
                 self.assertEqual(migrated["id"], schedule["id"])
                 self.assertEqual(migrated["instruction"], "continue later")
@@ -2670,7 +2670,7 @@ os._exit(0)
                     "pending_tool_index": 0,
                 }
                 store.save_agent_worker_checkpoint(mission_id, worker_key, "running", checkpoint)
-                self.assertEqual(store._db.execute("PRAGMA user_version").fetchone()[0], 10)
+                self.assertEqual(store._db.execute("PRAGMA user_version").fetchone()[0], 11)
                 self.assertEqual(
                     store.load_agent_worker_checkpoint(mission_id, worker_key),
                     {"status": "running", "checkpoint": checkpoint},
