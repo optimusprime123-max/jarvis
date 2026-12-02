@@ -177,6 +177,8 @@ The smoke report now records Ollama's runtime version, end-to-end time, time to 
 
 **Exit gate:** representative multi-app tasks complete with verified postconditions; UI changes cause recovery or a clear pause rather than blind clicks; action history is reviewable; protected actions remain approval-gated. No stealth/evasion behavior.
 
+**Implemented verification-wait slice (2 December 2026):** `desktop.wait_for_control` polls a selected window for an exact visible UI Automation control to appear or disappear. It is read-only, cancellation-aware, and capped at 15 seconds. A missing control is considered absent only after a complete bounded scan; incomplete scans, ambiguity, timeout, and cancellation return `verified: false`. This lets the mission check a UI postcondition after a click without blindly replaying the click. Real-desktop task coverage and visual grounding/recovery are still open.
+
 ### 4. Upgrade the swarm from parallel research to scoped execution
 
 **Purpose:** make delegation improve outcomes without multiplying uncontrolled authority.

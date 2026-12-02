@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 import time
 from typing import Any
@@ -54,6 +55,27 @@ def install_desktop_tools(registry: ToolRegistry) -> None:
         },
         sensitivity="desktop_state",
         execute=_observe_window,
+    ))
+    registry.add(Tool(
+        name="desktop.wait_for_control",
+        description=(
+            "After a desktop action, wait briefly for one exact UI Automation control to become visible or absent. "
+            "This is read-only and returns verified=false on timeout or incomplete observation; it never repeats the action."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "minLength": 1, "maxLength": 300},
+                "control": {"type": "string", "minLength": 1, "maxLength": 300},
+                "condition": {"type": "string", "enum": ["visible", "absent"]},
+                "timeout_seconds": {"type": "number", "minimum": 0, "maximum": 15},
+                "poll_interval_ms": {"type": "integer", "minimum": 100, "maximum": 2000},
+            },
+            "required": ["title", "control", "condition"],
+            "additionalProperties": False,
+        },
+        sensitivity="desktop_state",
+        execute=_wait_for_control,
     ))
     registry.add(Tool(
         name="desktop.click_control",
@@ -291,6 +313,101 @@ def _observe_window(args: dict[str, Any], _context: ToolContext) -> dict[str, An
     requested = sum(status != "not_requested" for status in statuses)
     result["status"] = "complete" if available == requested else "partial" if available else "unavailable"
     return result
+
+
+def _wait_for_control(args: dict[str, Any], context: ToolContext | None) -> dict[str, Any]:
+    """Wait for an exact visible control state without ever retrying an action."""
+    condition = args["condition"]
+    if condition not in {"visible", "absent"}:
+        raise ValueError("Condition must be 'visible' or 'absent'.")
+    timeout = float(args.get("timeout_seconds", 5))
+    if not math.isfinite(timeout) or timeout < 0 or timeout > 15:
+        raise ValueError("Timeout must be between 0 and 15 seconds.")
+    interval_ms = int(args.get("poll_interval_ms", 250))
+    if not 100 <= interval_ms <= 2000:
+        raise ValueError("Poll interval must be between 100 and 2000 milliseconds.")
+
+    started = time.monotonic()
+    deadline = started + timeout
+    last_status = "window_not_found"
+    last_match_count = 0
+    window_title = ""
+    cancellation = getattr(context, "cancellation_event", None)
+
+    while True:
+        if cancellation is not None and cancellation.is_set():
+            return {
+                "verified": False,
+                "status": "cancelled",
+                "condition": condition,
+                "control": args["control"],
+                "window": window_title,
+                "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
+            }
+        try:
+            window = _find_window(args["title"])
+        except LookupError as exc:
+            if "ambiguous" in str(exc).casefold():
+                return {
+                    "verified": False,
+                    "status": "ambiguous_window",
+                    "condition": condition,
+                    "control": args["control"],
+                    "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
+                }
+            last_status = "window_not_found"
+        else:
+            window_title = str(window.window_text())[:300]
+            last_match_count, scan_complete = _count_visible_named_controls(window, args["control"])
+            condition_met = last_match_count > 0 if condition == "visible" else last_match_count == 0
+            if condition_met and (condition == "visible" or scan_complete):
+                return {
+                    "verified": True,
+                    "status": "condition_met",
+                    "condition": condition,
+                    "control": args["control"],
+                    "match_count": last_match_count,
+                    "window": window_title,
+                    "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
+                }
+            last_status = "observation_incomplete" if not scan_complete else "condition_not_met"
+
+        now = time.monotonic()
+        if now >= deadline:
+            return {
+                "verified": False,
+                "status": last_status,
+                "condition": condition,
+                "control": args["control"],
+                "match_count": last_match_count,
+                "window": window_title,
+                "elapsed_ms": round((now - started) * 1000, 2),
+            }
+        time.sleep(min(interval_ms / 1000, deadline - now))
+
+
+def _count_visible_named_controls(window: Any, selector: str) -> tuple[int, bool]:
+    """Return an exact-name match count and whether the entire bounded tree was scanned."""
+    needle = selector.strip().casefold()
+    count = 0
+    complete = True
+    controls_seen = 0
+    try:
+        controls = window.descendants()
+        for control in controls:
+            controls_seen += 1
+            if controls_seen > 5000:
+                complete = False
+                break
+            try:
+                info = control.element_info
+                if str(info.name or "").strip().casefold() == needle and bool(info.visible):
+                    count += 1
+            except Exception:
+                complete = False
+    except Exception:
+        complete = False
+    return count, complete
 
 
 def _click_control(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:

@@ -283,6 +283,7 @@ class PrivacyAndToolTests(unittest.TestCase):
         shared_desktop_names = {item["function"]["name"] for item in desktop_registry.schemas(shared)}
         self.assertIn("desktop.set_text_field", shared_desktop_names)
         self.assertIn("desktop.set_form_control", shared_desktop_names)
+        self.assertIn("desktop.wait_for_control", shared_desktop_names)
 
     def test_browser_screenshot_capture_is_scaled_and_private_tool_is_gated(self) -> None:
         class FakeImage:
@@ -630,6 +631,67 @@ class PrivacyAndToolTests(unittest.TestCase):
         self.assertEqual(screenshot_only["layers"]["screenshot"]["status"], "available")
         self.assertIn("_jarvis_image_attachment", screenshot_only)
         self.assertNotIn("private UI Automation detail", str(screenshot_only))
+
+    def test_desktop_wait_for_control_verifies_visible_or_fully_scanned_absence(self) -> None:
+        save = SimpleNamespace(element_info=SimpleNamespace(name="Save", visible=True))
+        empty = SimpleNamespace(window_text=lambda: "Editor", descendants=lambda: [])
+        visible = SimpleNamespace(window_text=lambda: "Editor", descendants=lambda: [save])
+        with patch("jarvis.tools.desktop._find_window", side_effect=[empty, visible]), patch(
+            "jarvis.tools.desktop.time.sleep", return_value=None,
+        ):
+            appeared = desktop_tools._wait_for_control({
+                "title": "Editor", "control": "Save", "condition": "visible",
+                "timeout_seconds": 1, "poll_interval_ms": 100,
+            }, None)
+        self.assertTrue(appeared["verified"])
+        self.assertEqual(appeared["status"], "condition_met")
+        self.assertEqual(appeared["match_count"], 1)
+
+        with patch("jarvis.tools.desktop._find_window", return_value=empty):
+            absent = desktop_tools._wait_for_control({
+                "title": "Editor", "control": "Save", "condition": "absent", "timeout_seconds": 0,
+            }, None)
+        self.assertTrue(absent["verified"])
+        self.assertEqual(absent["status"], "condition_met")
+
+    def test_desktop_wait_for_control_never_claims_absence_after_incomplete_scan(self) -> None:
+        class BrokenControl:
+            @property
+            def element_info(self) -> Any:
+                raise RuntimeError("private provider detail")
+
+        window = SimpleNamespace(window_text=lambda: "Editor", descendants=lambda: [BrokenControl()])
+        with patch("jarvis.tools.desktop._find_window", return_value=window):
+            result = desktop_tools._wait_for_control({
+                "title": "Editor", "control": "Save", "condition": "absent", "timeout_seconds": 0,
+            }, None)
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["status"], "observation_incomplete")
+        self.assertNotIn("private provider detail", str(result))
+
+    def test_desktop_wait_for_control_is_bounded_and_cancellable(self) -> None:
+        window = SimpleNamespace(window_text=lambda: "Editor", descendants=lambda: [])
+        with patch("jarvis.tools.desktop._find_window", return_value=window):
+            timed_out = desktop_tools._wait_for_control({
+                "title": "Editor", "control": "Save", "condition": "visible", "timeout_seconds": 0,
+            }, None)
+        self.assertFalse(timed_out["verified"])
+        self.assertEqual(timed_out["status"], "condition_not_met")
+
+        cancelled = threading.Event()
+        cancelled.set()
+        result = desktop_tools._wait_for_control({
+            "title": "Editor", "control": "Save", "condition": "visible",
+        }, SimpleNamespace(cancellation_event=cancelled))
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["status"], "cancelled")
+
+        for bad_timeout in (float("nan"), float("inf"), 15.1):
+            with self.subTest(timeout=bad_timeout), self.assertRaisesRegex(ValueError, "between 0 and 15"):
+                desktop_tools._wait_for_control({
+                    "title": "Editor", "control": "Save", "condition": "visible",
+                    "timeout_seconds": bad_timeout,
+                }, None)
 
 
     def test_browser_listing_filters_by_executable_and_caps_results(self) -> None:
