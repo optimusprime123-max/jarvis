@@ -13,6 +13,7 @@ from typing import Any, Sequence
 from urllib.parse import urlparse
 
 from jarvis.agent import MissionRunner, MissionResult
+from jarvis.autostart import AutoStartError, TASK_NAME, inspect_autostart, install_autostart, remove_autostart
 from jarvis.config import ConfigError, Settings, initialize_config, load_settings, save_allowed_roots
 from jarvis.models import ModelError, provider_names
 from jarvis.memory import search_user_memories
@@ -140,6 +141,11 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--interval-seconds", type=int, default=30)
     watch.add_argument("--limit", type=int, default=10)
     watch.set_defaults(handler=_scheduler_watch)
+    autostart = schedule_actions.add_parser("autostart", help="Manage optional Windows logon start for the local-only watcher")
+    autostart_actions = autostart.add_subparsers(dest="autostart_action", required=True)
+    autostart_actions.add_parser("status", help="Inspect the Jarvis logon task").set_defaults(handler=_scheduler_autostart_status)
+    autostart_actions.add_parser("install", help="Start the local-only watcher at this Windows user's logon").set_defaults(handler=_scheduler_autostart_install)
+    autostart_actions.add_parser("remove", help="Remove the Jarvis logon task").set_defaults(handler=_scheduler_autostart_remove)
     schedule_cancel = schedule_actions.add_parser("cancel", help="Cancel one pending continuation")
     schedule_cancel.add_argument("schedule_id")
     schedule_cancel.set_defaults(handler=_scheduler_cancel)
@@ -745,6 +751,37 @@ def _scheduler_watch(args: argparse.Namespace) -> int:
     finally:
         signal.signal(signal.SIGINT, previous_sigint)
     print(f"Scheduler watch stopped after {cycles} poll cycle(s).")
+    return 0
+
+
+def _scheduler_autostart_status(_args: argparse.Namespace) -> int:
+    status = inspect_autostart()
+    if not status.exists:
+        print("Windows logon auto-start is not installed.")
+    elif status.managed_by_jarvis:
+        print(f"Windows logon auto-start is installed for the local-only watcher ({TASK_NAME}).")
+    else:
+        print(f"The task name {TASK_NAME!r} is used by another task; Jarvis will not modify it.")
+    return 0
+
+
+def _scheduler_autostart_install(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    if not any(provider.locality == "local" for provider in settings.providers.values()):
+        raise AutoStartError("Configure at least one local model provider before installing the logon watcher.")
+    install_autostart(settings.config_path, settings.data_dir)
+    print(f"Installed the current-user Windows logon task ({TASK_NAME}).")
+    print("It runs only `scheduler watch`: online missions stay pending for fresh interactive approval, with no web or memory grant.")
+    print("Use `jarvis scheduler autostart remove` to remove it.")
+    return 0
+
+
+def _scheduler_autostart_remove(_args: argparse.Namespace) -> int:
+    removed = remove_autostart()
+    if removed:
+        print("Removed the Jarvis Windows logon task.")
+    else:
+        print("The Jarvis Windows logon task is not installed.")
     return 0
 
 
