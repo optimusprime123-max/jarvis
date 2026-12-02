@@ -152,6 +152,7 @@ class MissionRunner:
             memory_shared_for_cloud=share_memory,
         )
         privacy.validate()
+        self.store.reconcile_tool_effects_on_resume(mission_id)
         saved_messages = mission["messages"]
         conversation = saved_messages[1:] if saved_messages and saved_messages[0].get("role") == "system" else saved_messages
         messages = [
@@ -314,15 +315,41 @@ class MissionRunner:
         pending = [(call_id, name) for call_id, name in requested.items() if call_id and call_id not in answered]
         if pending:
             for call_id, name in pending:
+                effect_state = self.store.interrupt_tool_effect(mission_id, "lead", call_id)
+                interrupted_details = {"tool": name, "call_id": call_id}
+                if effect_state is not None:
+                    interrupted_details["effect_state"] = effect_state
+                if effect_state == "completed":
+                    interruption = {
+                        "status": "completed_result_not_saved",
+                        "message": "The action completed, but its result was not saved to the conversation. Do not repeat it; verify the current state before continuing.",
+                    }
+                elif effect_state in {
+                    "denied",
+                    "invalidated",
+                    "interrupted_before_decision",
+                    "interrupted_before_effect",
+                }:
+                    interruption = {
+                        "status": "not_executed",
+                        "message": "The action did not execute. Request fresh approval only if it is still needed.",
+                    }
+                else:
+                    interruption = {
+                        "status": "uncertain",
+                        "message": "Jarvis stopped before saving this tool result. The action may have happened, so do not repeat it automatically; check the app or file system first.",
+                    }
+                if effect_state is None:
+                    interruption["status"] = "interrupted"
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call_id,
                     "name": name,
                     "content": tool_message({
-                        "status": "interrupted",
-                        "message": "Jarvis stopped before saving this tool result and did not retry it, because the action may already have happened. Check the app or file system before deciding what to do next.",
+                        **interruption,
+                        **({"effect_state": effect_state} if effect_state is not None else {}),
                     }),
                 })
-                self.store.add_event(mission_id, "tool_interrupted", {"tool": name, "call_id": call_id})
+                self.store.add_event(mission_id, "tool_interrupted", interrupted_details)
             self.store.update_mission(mission_id, messages, "paused")
         return messages

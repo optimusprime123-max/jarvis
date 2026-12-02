@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from threading import Event
 from typing import Any, Callable
+from uuid import uuid4
 
 from jarvis.config import Settings
 from jarvis.privacy import MissionPrivacy, PrivacyError
@@ -85,43 +86,47 @@ class ToolRegistry:
         if context.call_id:
             details["call_id"] = context.call_id
         authorization_details: dict[str, Any] = {}
+        effect_identity: tuple[str, str, str] | None = None
         if tool.approval_required:
             arguments_sha256 = _arguments_sha256(arguments)
+            actor = context.actor or "lead"
+            call_id = context.call_id or uuid4().hex
+            effect_identity = (actor, call_id, arguments_sha256)
+            details.update({"actor": actor, "call_id": call_id})
             authorization_details = {
                 "sensitivity": tool.sensitivity,
                 "arguments_sha256": arguments_sha256,
             }
-            request_event_id = context.store.add_event(
-                context.mission_id,
-                "tool_approval_requested",
-                {**details, **authorization_details},
+            context.store.begin_tool_effect(
+                context.mission_id, actor, call_id, name, tool.sensitivity, arguments_sha256
             )
-            approved = approve(tool, arguments)
+            try:
+                approved = approve(tool, arguments)
+            except Exception:
+                context.store.invalidate_tool_effect(
+                    context.mission_id, actor, call_id, arguments_sha256, "approval_callback_failed"
+                )
+                raise
+            if not isinstance(approved, bool):
+                context.store.invalidate_tool_effect(
+                    context.mission_id, actor, call_id, arguments_sha256, "approval_callback_returned_non_boolean"
+                )
+                raise ToolError("The approval callback must return a boolean decision; refusing to execute.")
             try:
                 approved_arguments_sha256 = _arguments_sha256(arguments)
             except (TypeError, ValueError, RecursionError):
                 approved_arguments_sha256 = None
             if approved_arguments_sha256 != arguments_sha256:
-                context.store.add_event(
+                context.store.invalidate_tool_effect(
                     context.mission_id,
-                    "tool_approval_invalidated",
-                    {
-                        **details,
-                        **authorization_details,
-                        "request_event_id": request_event_id,
-                        "reason": "arguments_changed_during_approval",
-                    },
+                    actor,
+                    call_id,
+                    arguments_sha256,
+                    "arguments_changed_during_approval",
                 )
                 raise ToolError("Tool arguments changed during approval; refusing to execute the unreviewed action.")
-            decision_event_id = context.store.add_event(
-                context.mission_id,
-                "tool_approval_decided",
-                {
-                    **details,
-                    **authorization_details,
-                    "request_event_id": request_event_id,
-                    "decision": "approved" if approved else "denied",
-                },
+            decision_event_id = context.store.decide_tool_effect(
+                context.mission_id, actor, call_id, arguments_sha256, approved
             )
             authorization_details["approval_event_id"] = decision_event_id
             if not approved:
@@ -131,35 +136,33 @@ class ToolRegistry:
                     {**details, **authorization_details},
                 )
                 return {"status": "denied", "message": "The user declined this action."}
-            context.store.add_event(
-                context.mission_id,
-                "tool_effect_started",
-                {**details, **authorization_details},
-            )
+            context.store.start_tool_effect(context.mission_id, actor, call_id, arguments_sha256)
         try:
             result = tool.execute(arguments, context)
         except Exception as exc:
-            context.store.add_event(
-                context.mission_id,
-                "tool_error",
-                {
-                    **details,
-                    **authorization_details,
-                    **({"effect_state": "uncertain"} if tool.approval_required else {}),
-                    "error": str(exc)[:500],
-                },
-            )
+            if effect_identity is not None:
+                actor, call_id, arguments_sha256 = effect_identity
+                context.store.fail_tool_effect(
+                    context.mission_id, actor, call_id, arguments_sha256, str(exc)[:500]
+                )
+            else:
+                context.store.add_event(
+                    context.mission_id,
+                    "tool_error",
+                    {**details, "error": str(exc)[:500]},
+                )
             raise
-        context.last_event_id = context.store.add_event(
-            context.mission_id,
-            "tool_completed",
-            {
-                **details,
-                **authorization_details,
-                "result_type": type(result).__name__,
-                **({"effect_state": "completed"} if tool.approval_required else {}),
-            },
-        )
+        if effect_identity is not None:
+            actor, call_id, arguments_sha256 = effect_identity
+            context.last_event_id = context.store.complete_tool_effect(
+                context.mission_id, actor, call_id, arguments_sha256, type(result).__name__
+            )
+        else:
+            context.last_event_id = context.store.add_event(
+                context.mission_id,
+                "tool_completed",
+                {**details, "result_type": type(result).__name__},
+            )
         return result
 
     def get(self, name: str) -> Tool | None:

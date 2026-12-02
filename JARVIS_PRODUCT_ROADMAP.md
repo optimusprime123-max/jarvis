@@ -1,6 +1,6 @@
 # Jarvis Product Architecture and Build Roadmap
 
-**Updated:** 28 November 2026
+**Updated:** 2 December 2026
 
 **Status:** Active north star and implementation sequence
 **Product premise:** Jarvis is one persistent personal operator that turns a high-level outcome into coordinated, verified work across the user's computer, files, browser, research sources, and approved services.
@@ -139,7 +139,7 @@ The smoke report now records Ollama's runtime version, end-to-end time, time to 
 
 **Exit gate:** mission status is inspectable without dumping private conversation; pause/resume survives process restart; no protected action executes without its grant; uncertain actions are never silently replayed; budgets and stop controls behave predictably.
 
-**Implemented kernel slice (28 November 2026):** approval-required tools now persist an encrypted request/decision receipt containing the tool, capability class, canonical argument hash, and decision. The arguments are not copied into that receipt; changes made by an approval callback invalidate the approval. The effect-start event and completion/error state make an approved action's interrupted or uncertain boundary visible. Persistent policy editing, GUI waitpoints, automatic reconciliation, and exactly-once guarantees for external services remain open.
+**Implemented kernel slice (2 December 2026):** approval-required tools now use a durable, unique effect record per mission/actor/call ID, plus encrypted request/decision receipts containing the tool, capability class, canonical argument hash, and decision. The arguments are not copied into the receipt; changes made by an approval callback invalidate the approval. Resume reconciles pending approval, approved-before-start, and started-but-unfinished states, and the same call ID cannot execute again. Persistent policy editing, GUI waitpoints, richer reconciliation, and exactly-once guarantees for external services remain open.
 
 ### 2. Build the research and knowledge fabric
 

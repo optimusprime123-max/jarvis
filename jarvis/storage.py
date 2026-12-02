@@ -17,7 +17,7 @@ from typing import Any
 from uuid import uuid4
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 MAX_RESEARCH_SOURCES_PER_MISSION = 100
 MAX_RESEARCH_SOURCE_TEXT_CHARS = 32_000
 MAX_USER_MEMORIES = 500
@@ -222,6 +222,25 @@ class StateStore:
                 );
                 CREATE INDEX IF NOT EXISTS user_memories_updated_idx
                     ON user_memories(updated_at DESC, id DESC);
+                CREATE TABLE IF NOT EXISTS tool_effects (
+                    mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+                    actor TEXT NOT NULL,
+                    call_id TEXT NOT NULL,
+                    tool TEXT NOT NULL,
+                    sensitivity TEXT NOT NULL,
+                    arguments_sha256 TEXT NOT NULL CHECK(length(arguments_sha256) = 64),
+                    status TEXT NOT NULL CHECK(status IN (
+                        'pending_approval', 'approved', 'denied', 'running', 'completed',
+                        'uncertain', 'invalidated', 'interrupted_before_decision', 'interrupted_before_effect'
+                    )),
+                    request_event_id INTEGER,
+                    approval_event_id INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(mission_id, actor, call_id)
+                );
+                CREATE INDEX IF NOT EXISTS tool_effects_mission_idx
+                    ON tool_effects(mission_id, created_at DESC);
                 CREATE TABLE IF NOT EXISTS mission_schedules (
                     id TEXT PRIMARY KEY,
                     mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
@@ -353,6 +372,9 @@ class StateStore:
             if current_version < 9:
                 # v9 adds a bounded local store for explicitly approved cross-mission memory.
                 self._db.execute("PRAGMA user_version = 9")
+            if current_version < 10:
+                # v10 adds a unique, durable lifecycle for approval-gated tool effects.
+                self._db.execute("PRAGMA user_version = 10")
 
     def create_mission(
         self,
@@ -1184,11 +1206,271 @@ class StateStore:
 
     def add_event(self, mission_id: str, kind: str, details: dict[str, Any]) -> int:
         with self._lock, self._db:
-            cursor = self._db.execute(
-                "INSERT INTO mission_events(mission_id, created_at, kind, details) VALUES (?, ?, ?, ?)",
-                (mission_id, _utc_now(), kind, self._cipher.protect(_json_bytes(details))),
-            )
+            return self._insert_event_unlocked(mission_id, kind, details, _utc_now())
+
+    def _insert_event_unlocked(self, mission_id: str, kind: str, details: dict[str, Any], created_at: str) -> int:
+        cursor = self._db.execute(
+            "INSERT INTO mission_events(mission_id, created_at, kind, details) VALUES (?, ?, ?, ?)",
+            (mission_id, created_at, kind, self._cipher.protect(_json_bytes(details))),
+        )
         return int(cursor.lastrowid)
+
+    def begin_tool_effect(
+        self,
+        mission_id: str,
+        actor: str,
+        call_id: str,
+        tool: str,
+        sensitivity: str,
+        arguments_sha256: str,
+    ) -> int:
+        _validate_tool_effect_identity(mission_id, actor, call_id, tool, sensitivity, arguments_sha256)
+        now = _utc_now()
+        base_details = {
+            "actor": actor,
+            "call_id": call_id,
+            "tool": tool,
+            "sensitivity": sensitivity,
+            "arguments_sha256": arguments_sha256,
+        }
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute(
+                    "INSERT INTO tool_effects(mission_id, actor, call_id, tool, sensitivity, arguments_sha256, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 'pending_approval', ?, ?)",
+                    (mission_id, actor, call_id, tool, sensitivity, arguments_sha256, now, now),
+                )
+            except sqlite3.IntegrityError as exc:
+                existing = self._db.execute(
+                    "SELECT 1 FROM tool_effects WHERE mission_id=? AND actor=? AND call_id=?",
+                    (mission_id, actor, call_id),
+                ).fetchone()
+                if existing:
+                    raise StorageError("This tool call ID already has an effect record; refusing to replay it.") from exc
+                raise
+            request_event_id = self._insert_event_unlocked(
+                mission_id, "tool_approval_requested", base_details, now
+            )
+            self._db.execute(
+                "UPDATE tool_effects SET request_event_id=? WHERE mission_id=? AND actor=? AND call_id=?",
+                (request_event_id, mission_id, actor, call_id),
+            )
+        return request_event_id
+
+    def decide_tool_effect(
+        self,
+        mission_id: str,
+        actor: str,
+        call_id: str,
+        arguments_sha256: str,
+        approved: bool,
+    ) -> int:
+        _validate_tool_effect_key(mission_id, actor, call_id, arguments_sha256)
+        if not isinstance(approved, bool):
+            raise ValueError("Tool approval decisions must be boolean.")
+        now = _utc_now()
+        decision = "approved" if approved else "denied"
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            current = self._require_tool_effect_identity(mission_id, actor, call_id, arguments_sha256)
+            if current["status"] != "pending_approval":
+                raise StorageError("This tool effect is no longer waiting for an approval decision.")
+            details = _tool_effect_event_details(current)
+            details["decision"] = decision
+            details["request_event_id"] = current["request_event_id"]
+            event_id = self._insert_event_unlocked(mission_id, "tool_approval_decided", details, now)
+            cursor = self._db.execute(
+                "UPDATE tool_effects SET status=?, approval_event_id=?, updated_at=? "
+                "WHERE mission_id=? AND actor=? AND call_id=? AND status='pending_approval'",
+                (decision, event_id, now, mission_id, actor, call_id),
+            )
+            if cursor.rowcount != 1:
+                raise StorageError("The tool effect changed while its approval decision was being recorded.")
+        return event_id
+
+    def start_tool_effect(self, mission_id: str, actor: str, call_id: str, arguments_sha256: str) -> int:
+        now = _utc_now()
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._require_tool_effect_identity(mission_id, actor, call_id, arguments_sha256)
+            if row["status"] != "approved":
+                raise StorageError("The tool effect has no current approval to start.")
+            details = _tool_effect_event_details(row)
+            details["approval_event_id"] = row["approval_event_id"]
+            event_id = self._insert_event_unlocked(mission_id, "tool_effect_started", details, now)
+            cursor = self._db.execute(
+                "UPDATE tool_effects SET status='running', updated_at=? "
+                "WHERE mission_id=? AND actor=? AND call_id=? AND status='approved'",
+                (now, mission_id, actor, call_id),
+            )
+            if cursor.rowcount != 1:
+                raise StorageError("The tool effect changed before execution could start.")
+        return event_id
+
+    def invalidate_tool_effect(
+        self,
+        mission_id: str,
+        actor: str,
+        call_id: str,
+        arguments_sha256: str,
+        reason: str,
+    ) -> int:
+        now = _utc_now()
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._require_tool_effect_identity(mission_id, actor, call_id, arguments_sha256)
+            if row["status"] != "pending_approval":
+                raise StorageError("This tool effect is no longer awaiting approval and cannot be invalidated.")
+            details = _tool_effect_event_details(row)
+            details["reason"] = str(reason)[:120]
+            event_id = self._insert_event_unlocked(mission_id, "tool_approval_invalidated", details, now)
+            cursor = self._db.execute(
+                "UPDATE tool_effects SET status='invalidated', updated_at=? "
+                "WHERE mission_id=? AND actor=? AND call_id=? AND status='pending_approval'",
+                (now, mission_id, actor, call_id),
+            )
+            if cursor.rowcount != 1:
+                raise StorageError("The tool effect changed before its approval could be invalidated.")
+        return event_id
+
+    def complete_tool_effect(
+        self,
+        mission_id: str,
+        actor: str,
+        call_id: str,
+        arguments_sha256: str,
+        result_type: str,
+    ) -> int:
+        now = _utc_now()
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._require_tool_effect_identity(mission_id, actor, call_id, arguments_sha256)
+            if row["status"] != "running":
+                raise StorageError("The tool effect is not in a running state and cannot be completed.")
+            details = _tool_effect_event_details(row)
+            details.update({
+                "approval_event_id": row["approval_event_id"],
+                "result_type": str(result_type)[:80],
+                "effect_state": "completed",
+            })
+            event_id = self._insert_event_unlocked(mission_id, "tool_completed", details, now)
+            cursor = self._db.execute(
+                "UPDATE tool_effects SET status='completed', updated_at=? "
+                "WHERE mission_id=? AND actor=? AND call_id=? AND status='running'",
+                (now, mission_id, actor, call_id),
+            )
+            if cursor.rowcount != 1:
+                raise StorageError("The tool effect changed before completion could be recorded.")
+        return event_id
+
+    def fail_tool_effect(
+        self,
+        mission_id: str,
+        actor: str,
+        call_id: str,
+        arguments_sha256: str,
+        error: str,
+    ) -> int:
+        now = _utc_now()
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._require_tool_effect_identity(mission_id, actor, call_id, arguments_sha256)
+            if row["status"] != "running":
+                raise StorageError("The tool effect is not in a running state and cannot be marked uncertain.")
+            details = _tool_effect_event_details(row)
+            details.update({
+                "approval_event_id": row["approval_event_id"],
+                "effect_state": "uncertain",
+                "error": str(error)[:500],
+            })
+            event_id = self._insert_event_unlocked(mission_id, "tool_error", details, now)
+            cursor = self._db.execute(
+                "UPDATE tool_effects SET status='uncertain', updated_at=? "
+                "WHERE mission_id=? AND actor=? AND call_id=? AND status='running'",
+                (now, mission_id, actor, call_id),
+            )
+            if cursor.rowcount != 1:
+                raise StorageError("The tool effect changed before its uncertain outcome could be recorded.")
+        return event_id
+
+    def interrupt_tool_effect(self, mission_id: str, actor: str, call_id: str) -> str | None:
+        _validate_tool_effect_actor_call(mission_id, actor, call_id)
+        now = _utc_now()
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute(
+                "SELECT * FROM tool_effects WHERE mission_id=? AND actor=? AND call_id=?",
+                (mission_id, actor, call_id),
+            ).fetchone()
+            if row is None:
+                return None
+            transitions = {
+                "pending_approval": "interrupted_before_decision",
+                "approved": "interrupted_before_effect",
+                "running": "uncertain",
+            }
+            new_status = transitions.get(str(row["status"]))
+            if new_status is None:
+                return str(row["status"])
+            details = _tool_effect_event_details(row)
+            details.update({"previous_state": str(row["status"]), "effect_state": new_status})
+            self._insert_event_unlocked(mission_id, "tool_effect_interrupted", details, now)
+            self._db.execute(
+                "UPDATE tool_effects SET status=?, updated_at=? WHERE mission_id=? AND actor=? AND call_id=?",
+                (new_status, now, mission_id, actor, call_id),
+            )
+            return new_status
+
+    def reconcile_tool_effects_on_resume(self, mission_id: str) -> dict[str, str]:
+        transitions = {
+            "pending_approval": "interrupted_before_decision",
+            "approved": "interrupted_before_effect",
+            "running": "uncertain",
+        }
+        now = _utc_now()
+        recovered: dict[str, str] = {}
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            rows = self._db.execute(
+                "SELECT * FROM tool_effects WHERE mission_id=? AND status IN ('pending_approval', 'approved', 'running')",
+                (mission_id,),
+            ).fetchall()
+            for row in rows:
+                previous = str(row["status"])
+                new_status = transitions[previous]
+                details = _tool_effect_event_details(row)
+                details.update({
+                    "previous_state": previous,
+                    "effect_state": new_status,
+                    "recovered_on_resume": True,
+                })
+                self._insert_event_unlocked(mission_id, "tool_effect_interrupted", details, now)
+                cursor = self._db.execute(
+                    "UPDATE tool_effects SET status=?, updated_at=? "
+                    "WHERE mission_id=? AND actor=? AND call_id=? AND status=?",
+                    (new_status, now, mission_id, row["actor"], row["call_id"], previous),
+                )
+                if cursor.rowcount != 1:
+                    raise StorageError("A tool effect changed while interrupted actions were being reconciled.")
+                recovered[str(row["call_id"])] = new_status
+        return recovered
+
+    def _require_tool_effect_identity(
+        self,
+        mission_id: str,
+        actor: str,
+        call_id: str,
+        arguments_sha256: str,
+    ) -> sqlite3.Row:
+        _validate_tool_effect_key(mission_id, actor, call_id, arguments_sha256)
+        row = self._db.execute(
+            "SELECT * FROM tool_effects WHERE mission_id=? AND actor=? AND call_id=?",
+            (mission_id, actor, call_id),
+        ).fetchone()
+        if row is None or row["arguments_sha256"] != arguments_sha256:
+            raise StorageError("The tool effect record is missing or does not match this action's argument hash.")
+        return row
 
     def add_research_source(self, mission_id: str, source: dict[str, Any]) -> int:
         if not isinstance(mission_id, str) or not mission_id:
@@ -1973,6 +2255,53 @@ def _validated_user_memory_payload(
     if _USER_MEMORY_SECRET_RE.search("\n".join([clean_title, clean_content, *normalized_tags])):
         raise ValueError("Jarvis will not save text that looks like a credential, private key, or authentication code.")
     return {"title": clean_title, "content": clean_content, "tags": normalized_tags}
+
+
+def _validate_tool_effect_identity(
+    mission_id: str,
+    actor: str,
+    call_id: str,
+    tool: str,
+    sensitivity: str,
+    arguments_sha256: str,
+) -> None:
+    _validate_tool_effect_key(mission_id, actor, call_id, arguments_sha256)
+    for label, value, maximum in (
+        ("Tool name", tool, 180),
+        ("Tool sensitivity", sensitivity, 80),
+    ):
+        if not isinstance(value, str) or not value or len(value) > maximum:
+            raise ValueError(f"{label} must be non-empty text no longer than {maximum} characters.")
+
+
+def _validate_tool_effect_key(mission_id: str, actor: str, call_id: str, arguments_sha256: str) -> None:
+    _validate_tool_effect_actor_call(mission_id, actor, call_id)
+    if (
+        not isinstance(arguments_sha256, str)
+        or len(arguments_sha256) != 64
+        or any(character not in "0123456789abcdef" for character in arguments_sha256)
+    ):
+        raise ValueError("Tool argument fingerprints must be lowercase SHA-256 hex digests.")
+
+
+def _validate_tool_effect_actor_call(mission_id: str, actor: str, call_id: str) -> None:
+    for label, value, maximum in (
+        ("Mission ID", mission_id, 80),
+        ("Tool actor", actor, 120),
+        ("Tool call ID", call_id, 240),
+    ):
+        if not isinstance(value, str) or not value or len(value) > maximum:
+            raise ValueError(f"{label} must be non-empty text no longer than {maximum} characters.")
+
+
+def _tool_effect_event_details(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "actor": str(row["actor"]),
+        "call_id": str(row["call_id"]),
+        "tool": str(row["tool"]),
+        "sensitivity": str(row["sensitivity"]),
+        "arguments_sha256": str(row["arguments_sha256"]),
+    }
 
 
 def _parse_schedule_time(value: str) -> datetime:
