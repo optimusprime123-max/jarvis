@@ -43,6 +43,8 @@ Memory starts empty and is never captured automatically. Add a stable preference
 
 Memory tools are absent unless enabled for that run. A local mission uses `--use-memory`; an online mission uses `--share-memory` along with `--approve-cloud`. The latter lets selected memory entries enter the online model context. Grants are fresh on every resume and scheduled dispatch. When Jarvis proposes remembering, replacing, or forgetting something through a mission, each change stops for explicit user approval. The current user message takes precedence over saved memory, which may be stale.
 
+`jarvis missions show` includes `memory_retrievals`: saved-memory IDs and revisions that memory tools returned during that mission, with the retrieval tool and event ID. The encrypted access event contains references only; it does not store the search query or memory text. This proves which entries were exposed to the mission, not whether the model relied on them in its reasoning. `missions watch` streams the same bounded references as they are retrieved.
+
 ```powershell
 jarvis run --use-memory "Plan my week around my usual work preferences"
 jarvis run --provider my-cloud-profile --approve-cloud --share-memory "Draft a travel plan using my saved preferences"

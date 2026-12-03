@@ -61,6 +61,7 @@ from jarvis.tools import agents as agent_tools
 from jarvis.tools import agent_workspace as workspace_tools
 from jarvis.tools import files as file_tools
 from jarvis.tools.missions import install_mission_tools
+from jarvis.tools.memory import install_memory_tools
 from jarvis.tools.files import FilePolicyError, extract_text, index_roots, install_file_tools, resolve_granted_path
 from jarvis.tools.registry import Tool, ToolContext, ToolError, ToolRegistry
 from jarvis.tools.system import MAX_COMMAND_OUTPUT_BYTES, _run_command
@@ -127,6 +128,45 @@ class QueueProvider:
 
 
 class PrivacyAndToolTests(unittest.TestCase):
+    def test_memory_retrieval_records_only_ids_and_revisions_under_the_memory_grant(self) -> None:
+        registry = ToolRegistry()
+        install_memory_tools(registry)
+        private = MissionPrivacy("local")
+        self.assertEqual(registry.schemas(private), [])
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = make_settings(base / "data", (base,))
+            with StateStore(settings.database_path) as store:
+                memory_id = store.add_user_memory("Private preference", "Keep this content private", ["private-tag"])
+                mission_id = store.create_mission("Use saved context", "local", {"locality": "local"}, [])
+                context = ToolContext(
+                    settings,
+                    store,
+                    MissionPrivacy("local", memory_access_approved=True),
+                    mission_id,
+                )
+                with self.assertRaises(PrivacyError):
+                    registry.execute(
+                        "memory.search", {"query": "content"},
+                        ToolContext(settings, store, private, mission_id), lambda *_: False,
+                    )
+
+                result = registry.execute(
+                    "memory.search", {"query": "content"}, context,
+                    lambda *_: self.fail("memory retrieval needs no approval"),
+                )
+                self.assertEqual(result["memories"][0]["memory_id"], memory_id)
+                events = store.list_mission_events(mission_id, 20)
+                access = next(event for event in events if event["kind"] == "memory_context_accessed")
+                self.assertEqual(access["details"], {
+                    "tool": "memory.search",
+                    "memory_refs": [{"memory_id": memory_id, "revision": 1}],
+                })
+                serialized = json.dumps(access, ensure_ascii=False)
+                self.assertNotIn("content", serialized)
+                self.assertNotIn("Keep this content private", serialized)
+
     def test_durable_mission_plan_tools_follow_privacy_and_schedule_requires_approval(self) -> None:
         registry = ToolRegistry()
         install_mission_tools(registry)
@@ -2235,6 +2275,58 @@ class StorageAndFileTests(unittest.TestCase):
                 ])
             self.assertNotEqual(bad_interval_status, 0)
             self.assertNotEqual(bad_cursor_status, 0)
+
+    def test_mission_show_and_watch_expose_memory_retrieval_receipts_without_memory_text(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config = initialize_config(Path(temp) / "data")
+            settings = load_settings(config)
+            with StateStore(settings.database_path) as store:
+                memory_id = store.add_user_memory("Working style", "Private saved preference")
+                mission_id = store.create_mission(
+                    "Use my working style", "local", {"locality": "local"},
+                    [{"role": "user", "content": "Private conversation"}],
+                )
+                registry = ToolRegistry()
+                install_memory_tools(registry)
+                context = ToolContext(
+                    settings,
+                    store,
+                    MissionPrivacy("local", memory_access_approved=True),
+                    mission_id,
+                )
+                registry.execute(
+                    "memory.search", {"query": "Private"}, context,
+                    lambda *_: self.fail("memory retrieval needs no approval"),
+                )
+
+            output = StringIO()
+            with redirect_stdout(output):
+                status = main(["--config", str(config), "missions", "show", mission_id])
+            shown = json.loads(output.getvalue())
+            self.assertEqual(status, 0)
+            self.assertEqual(shown["memory_retrievals"], [{
+                "memory_id": memory_id,
+                "revision": 1,
+                "accesses": [{
+                    "event_id": next(event["id"] for event in shown["events"] if event["kind"] == "memory_context_accessed"),
+                    "tool": "memory.search",
+                }],
+            }])
+            self.assertNotIn("Private saved preference", output.getvalue())
+            self.assertNotIn('"query"', output.getvalue())
+
+            output = StringIO()
+            with redirect_stdout(output):
+                status = main(["--config", str(config), "missions", "watch", mission_id, "--once"])
+            watched = [json.loads(line) for line in output.getvalue().splitlines() if line.strip()]
+            memory_event = next(
+                item for item in watched
+                if item["type"] == "event" and item["kind"] == "memory_context_accessed"
+            )
+            self.assertEqual(status, 0)
+            self.assertEqual(memory_event["details"]["memory_refs"], [{"memory_id": memory_id, "revision": 1}])
+            self.assertNotIn("Private saved preference", output.getvalue())
+            self.assertNotIn('"content"', output.getvalue())
 
     def test_mission_evidence_command_shows_bounded_validated_tool_result(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

@@ -595,6 +595,7 @@ def _mission_show(args: argparse.Namespace) -> int:
             "model_budget": model_budget,
         },
         "events": events,
+        "memory_retrievals": _mission_memory_retrievals(events),
         "events_returned": len(events),
         "events_limit": max(1, min(int(args.events), 500)),
     }, ensure_ascii=False, indent=2))
@@ -666,6 +667,34 @@ def _mission_updated_at(events: list[dict[str, Any]]) -> str | None:
     return str(events[-1]["created_at"]) if events else None
 
 
+def _mission_memory_retrievals(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Summarize which saved memory revisions were returned during a mission."""
+    retrievals: dict[int, dict[str, Any]] = {}
+    for event in events:
+        if event.get("kind") != "memory_context_accessed":
+            continue
+        details = event.get("details") if isinstance(event.get("details"), dict) else {}
+        tool = details.get("tool")
+        refs = details.get("memory_refs")
+        if not isinstance(tool, str) or not isinstance(refs, list):
+            continue
+        for ref in refs[:50]:
+            if not isinstance(ref, dict):
+                continue
+            memory_id = ref.get("memory_id")
+            revision = ref.get("revision")
+            if type(memory_id) is not int or memory_id < 1 or type(revision) is not int or revision < 1:
+                continue
+            item = retrievals.setdefault(memory_id, {
+                "memory_id": memory_id,
+                "revision": revision,
+                "accesses": [],
+            })
+            item["revision"] = revision
+            item["accesses"].append({"event_id": int(event["id"]), "tool": tool})
+    return list(retrievals.values())
+
+
 def _watch_plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
     steps = []
     for step in plan.get("steps", [])[:32]:
@@ -691,6 +720,7 @@ def _watch_event(event: dict[str, Any]) -> dict[str, Any]:
         "reason", "omitted_turns", "omitted_images", "estimated_input_tokens", "input_budget_tokens",
         "name", "status", "tools_used", "artifacts", "resuming", "workers", "step_id", "revision",
         "evidence_event_ids", "decision", "effect_state", "previous_state",
+        "memory_refs",
     }
     safe_details: dict[str, Any] = {}
     for key in allowed_keys:
@@ -699,6 +729,14 @@ def _watch_event(event: dict[str, Any]) -> dict[str, Any]:
             continue
         if key == "usage" and isinstance(value, dict):
             safe_details[key] = {str(k): int(v) for k, v in value.items() if isinstance(v, int) and not isinstance(v, bool)}
+        elif key == "memory_refs" and isinstance(value, list):
+            safe_details[key] = [
+                {"memory_id": item["memory_id"], "revision": item["revision"]}
+                for item in value[:50]
+                if isinstance(item, dict)
+                and type(item.get("memory_id")) is int and item["memory_id"] > 0
+                and type(item.get("revision")) is int and item["revision"] > 0
+            ]
         elif key in {"tools_used", "artifacts", "workers", "evidence_event_ids"} and isinstance(value, list):
             safe_details[key] = [str(item)[:200] for item in value[:16]]
         elif isinstance(value, (str, int, float, bool)):

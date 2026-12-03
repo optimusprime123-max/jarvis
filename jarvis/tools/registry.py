@@ -204,6 +204,12 @@ class ToolRegistry:
                 "tool_completed",
                 {**details, "result_type": type(result).__name__},
             )
+        if tool.sensitivity == "user_memory" and name in {"memory.list", "memory.search", "memory.read"}:
+            context.store.add_event(
+                context.mission_id,
+                "memory_context_accessed",
+                {"tool": name, "memory_refs": _memory_references(name, result)},
+            )
         return result
 
     def get(self, name: str) -> Tool | None:
@@ -226,6 +232,35 @@ def _arguments_sha256(arguments: dict[str, Any]) -> str:
         allow_nan=False,
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _memory_references(tool_name: str, result: Any) -> list[dict[str, int]]:
+    """Keep a durable retrieval receipt without copying private memory text."""
+    if not isinstance(result, dict):
+        return []
+    if tool_name == "memory.read":
+        memory = result.get("memory")
+        candidates = [memory] if isinstance(memory, dict) else []
+    else:
+        candidates = result.get("memories", [])
+        if not isinstance(candidates, list):
+            return []
+    references: list[dict[str, int]] = []
+    seen: set[int] = set()
+    for memory in candidates[:50]:
+        if not isinstance(memory, dict):
+            continue
+        memory_id = memory.get("memory_id", memory.get("id"))
+        revision = memory.get("revision")
+        if (
+            type(memory_id) is not int or memory_id < 1
+            or type(revision) is not int or revision < 1
+            or memory_id in seen
+        ):
+            continue
+        references.append({"memory_id": memory_id, "revision": revision})
+        seen.add(memory_id)
+    return references
 
 
 def _validate_arguments(schema: dict[str, Any], value: dict[str, Any]) -> None:

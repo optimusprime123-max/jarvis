@@ -204,6 +204,8 @@ The smoke report now records Ollama's runtime version, end-to-end time, time to 
 
 **Implemented folder-trigger slice (2 December 2026):** explicit `jarvis triggers folder add` registrations scan direct regular files in one already-granted folder, use protected local snapshots and coalesced pending changes, and dispatch through the local-only watcher. A triggered mission receives only the local provider and read/list tools scoped to that folder; it cannot access web, memory, desktop, commands, or write tools. Triggers can be listed, paused, resumed, removed, or dispatched once. Snapshot limits and metadata-only change detection are documented in the README.
 
+**Implemented memory provenance slice (3 December 2026):** granted `memory.list`, `memory.search`, and `memory.read` calls append encrypted mission events containing only the returned memory IDs and revisions. `jarvis missions show` summarizes retrieved entries and their event/tool references; `missions watch` exposes the same bounded references. Search text and memory contents are not copied into the access events. This proves retrieval/exposure, not model reliance. Semantic retrieval, memory types, freshness/conflict handling, and pin/expiry policy remain open.
+
 - Separate factual/project, preference, procedural, episodic, and mission-state memory; attach provenance, scope, confidence, and retention policy.
 - Provide inspect, correct, pin, forget, export, and delete controls before automatic memory extraction becomes broad.
 - Retrieve only relevant memories and show which ones influenced a mission; do not treat untrusted sources as user preferences.
