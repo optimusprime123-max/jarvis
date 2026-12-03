@@ -10,6 +10,21 @@ from jarvis.tools.screenshots import capture_window_image
 from jarvis.tools.uia_controls import find_named_control, set_form_control_value, set_named_edit_value
 
 
+def add_window_target_parameters(registry: ToolRegistry, tool_names: tuple[str, ...]) -> None:
+    """Add stable window identity fields while retaining title-based compatibility."""
+    for name in tool_names:
+        tool = registry.get(name)
+        if tool is None:
+            continue
+        properties = tool.parameters.setdefault("properties", {})
+        properties["hwnd"] = {
+            "type": "integer", "minimum": 1,
+        }
+        required = tool.parameters.get("required")
+        if isinstance(required, list):
+            tool.parameters["required"] = [field for field in required if field != "title"]
+
+
 def install_desktop_tools(registry: ToolRegistry) -> None:
     registry.add(Tool(
         name="desktop.list_windows",
@@ -188,6 +203,11 @@ def install_desktop_tools(registry: ToolRegistry) -> None:
         execute=_drag,
         approval_required=True,
     ))
+    add_window_target_parameters(registry, (
+        "desktop.inspect_window", "desktop.capture_window", "desktop.observe_window", "desktop.wait_for_control",
+        "desktop.click_control", "desktop.click_at", "desktop.set_text_field", "desktop.set_form_control",
+        "desktop.type_text", "desktop.press_keys", "desktop.scroll", "desktop.drag",
+    ))
 
 
 def _desktop() -> Any:
@@ -198,33 +218,117 @@ def _desktop() -> Any:
     return Desktop(backend="uia")
 
 
-def _find_window(title: str) -> Any:
-    needle = title.casefold()
-    matches = [window for window in _desktop().windows(visible_only=True) if needle in str(window.window_text()).casefold()]
+def _window_hwnd(window: Any) -> int | None:
+    try:
+        value = getattr(window, "handle", None)
+        if value is None:
+            value = getattr(window.element_info, "handle", None)
+        result = int(value)
+        return result if result > 0 else None
+    except (AttributeError, TypeError, ValueError, OSError):
+        return None
+
+
+def _window_matches(window: Any, title: str | None, hwnd: int | None, process_id: int | None) -> bool:
+    try:
+        if hwnd is not None:
+            if _window_hwnd(window) != hwnd:
+                return False
+            return process_id is None or int(window.element_info.process_id) == process_id
+        if process_id is not None and int(window.element_info.process_id) != process_id:
+            return False
+        if title is not None and title.strip().casefold() not in str(window.window_text()).casefold():
+            return False
+        return True
+    except (AttributeError, TypeError, ValueError, OSError):
+        return False
+
+
+def _unique_windows_by_hwnd(windows: list[Any]) -> list[Any]:
+    unique: list[Any] = []
+    seen: set[int] = set()
+    for window in windows:
+        hwnd = _window_hwnd(window)
+        if hwnd is not None:
+            if hwnd in seen:
+                continue
+            seen.add(hwnd)
+        unique.append(window)
+    return unique
+
+
+def _validate_window_target(title: str | None, hwnd: int | None, process_id: int | None) -> None:
+    if title is not None and (not isinstance(title, str) or not title.strip()):
+        raise ValueError("Window title must be a non-empty string when provided.")
+    for name, value in (("hwnd", hwnd), ("process_id", process_id)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
+            raise ValueError(f"{name} must be a positive integer when provided.")
+    if title is None and hwnd is None and process_id is None:
+        raise ValueError("Provide hwnd, process_id, or a unique title to select a window.")
+
+
+def _find_window(
+    title: str | None = None,
+    *,
+    hwnd: int | None = None,
+    process_id: int | None = None,
+) -> Any:
+    _validate_window_target(title, hwnd, process_id)
+    matches = _unique_windows_by_hwnd([
+        window for window in _desktop().windows(visible_only=True)
+        if _window_matches(window, title, hwnd, process_id)
+    ])
     if not matches:
-        raise LookupError(f"No visible window matched {title!r}.")
+        identity = {key: value for key, value in (("hwnd", hwnd), ("process_id", process_id), ("title", title)) if value is not None}
+        raise LookupError(f"No visible window matched the supplied identity {identity}.")
     if len(matches) > 1:
-        names = [str(window.window_text()) for window in matches[:8]]
-        raise LookupError(f"Window title is ambiguous; use a more specific title. Matches: {names}")
+        choices = []
+        for window in matches[:8]:
+            try:
+                choices.append({
+                    "title": str(window.window_text())[:250],
+                    "process_id": int(window.element_info.process_id),
+                    "hwnd": _window_hwnd(window),
+                })
+            except (AttributeError, TypeError, ValueError, OSError):
+                continue
+        raise LookupError(f"Window target is ambiguous; select an exact hwnd from the matches: {choices}")
     return matches[0]
+
+
+def _window_from_args(args: dict[str, Any]) -> Any:
+    if args.get("hwnd") is None:
+        return _find_window(args.get("title"))
+    return _find_window(args.get("title"), hwnd=args["hwnd"])
 
 
 def _list_windows(_args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
     result = []
+    seen_hwnds: set[int] = set()
     for window in _desktop().windows(visible_only=True):
         try:
             title = str(window.window_text()).strip()
             if not title:
                 continue
             info = window.element_info
-            result.append({"title": title[:300], "process_id": int(info.process_id), "class_name": str(info.class_name)[:160]})
+            hwnd = _window_hwnd(window)
+            if hwnd is not None:
+                if hwnd in seen_hwnds:
+                    continue
+                seen_hwnds.add(hwnd)
+            result.append({
+                "title": title[:300],
+                "process_id": int(info.process_id),
+                "hwnd": hwnd,
+                "class_name": str(info.class_name)[:160],
+            })
         except Exception:
             continue
     return {"windows": result[:100], "count": min(len(result), 100)}
 
 
 def _inspect_window(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
-    window = _find_window(args["title"])
+    window = _window_from_args(args)
     limit = max(1, min(int(args.get("limit", 80)), 150))
     return {"window": str(window.window_text()), **_inspect_controls(window, limit)}
 
@@ -255,7 +359,7 @@ def _inspect_controls(window: Any, limit: int) -> dict[str, Any]:
 
 
 def _capture_window(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
-    window = _find_window(args["title"])
+    window = _window_from_args(args)
     return {
         "captured": True,
         "window": str(window.window_text())[:300],
@@ -265,7 +369,7 @@ def _capture_window(args: dict[str, Any], _context: ToolContext) -> dict[str, An
 
 def _observe_window(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
     """Collect accessibility state and an optional visual layer from one window handle."""
-    window = _find_window(args["title"])
+    window = _window_from_args(args)
     title = str(window.window_text())[:300]
     limit = max(1, min(int(args.get("limit", 80)), 150))
     include_screenshot = bool(args.get("include_screenshot", False))
@@ -345,7 +449,7 @@ def _wait_for_control(args: dict[str, Any], context: ToolContext | None) -> dict
                 "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
             }
         try:
-            window = _find_window(args["title"])
+            window = _window_from_args(args)
         except LookupError as exc:
             if "ambiguous" in str(exc).casefold():
                 return {
@@ -411,7 +515,7 @@ def _count_visible_named_controls(window: Any, selector: str) -> tuple[int, bool
 
 
 def _click_control(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
-    window = _find_window(args["title"])
+    window = _window_from_args(args)
     needle = args["control"].strip().casefold()
     matches = []
     for control in window.descendants():
@@ -427,7 +531,7 @@ def _click_control(args: dict[str, Any], _context: ToolContext) -> dict[str, Any
 
 
 def _click_at(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
-    window = _find_window(args["title"])
+    window = _window_from_args(args)
     rect = window.rectangle()
     x, y = int(args["x"]), int(args["y"])
     if x < 0 or y < 0 or x >= rect.width() or y >= rect.height():
@@ -437,7 +541,7 @@ def _click_at(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
 
 
 def _type_text(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
-    window = _find_window(args["title"])
+    window = _window_from_args(args)
     window.set_focus()
     text = args["text"]
     # Pywinauto uses brace expressions for special keys. Escape braces so this
@@ -450,13 +554,13 @@ def _type_text(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
 
 
 def _set_text_field(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
-    window = _find_window(args["title"])
+    window = _window_from_args(args)
     field_result = set_named_edit_value(window, args["field"], args["value"], label="desktop text field")
     return {"filled": args["field"], **field_result, "window": str(window.window_text())}
 
 
 def _set_form_control(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
-    window = _find_window(args["title"])
+    window = _window_from_args(args)
     control_types = {"checkbox": ("CheckBox",), "dropdown": ("ComboBox",)}
     control = find_named_control(
         window,
@@ -469,7 +573,7 @@ def _set_form_control(args: dict[str, Any], _context: ToolContext) -> dict[str, 
 
 
 def _press_keys(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
-    window = _find_window(args["title"])
+    window = _window_from_args(args)
     pieces = [part.strip().upper() for part in re.split(r"\s*\+\s*", args["keys"]) if part.strip()]
     allowed = {"CTRL", "CONTROL", "ALT", "SHIFT", "WIN", "ENTER", "TAB", "ESC", "ESCAPE", "SPACE", "BACKSPACE", "DELETE", "HOME", "END", "PAGEUP", "PAGEDOWN", "UP", "DOWN", "LEFT", "RIGHT"}
     allowed.update({chr(code) for code in range(ord("A"), ord("Z") + 1)})
@@ -479,7 +583,12 @@ def _press_keys(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
         raise ValueError("Only named keys and CTRL/ALT/SHIFT/WIN combinations are allowed.")
     modifiers = {"CTRL": "^", "CONTROL": "^", "ALT": "%", "SHIFT": "+", "WIN": "#"}
     key_names = {"PAGEUP": "PGUP", "PAGEDOWN": "PGDN", "ESCAPE": "ESC", "CONTROL": "CTRL"}
-    sequence = "".join(modifiers.get(part, "") for part in pieces[:-1]) + "{" + key_names.get(pieces[-1], pieces[-1]) + "}"
+    prefix = "".join(modifiers.get(part, "") for part in pieces[:-1])
+    final_key = key_names.get(pieces[-1], pieces[-1])
+    if prefix and len(final_key) == 1 and final_key.isalnum():
+        sequence = prefix + final_key.casefold()
+    else:
+        sequence = prefix + "{" + final_key + "}"
     window.set_focus()
     from pywinauto.keyboard import send_keys
 
@@ -488,7 +597,7 @@ def _press_keys(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
 
 
 def _scroll(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
-    window = _find_window(args["title"])
+    window = _window_from_args(args)
     rect = window.rectangle()
     has_x, has_y = "x" in args, "y" in args
     if has_x != has_y:
@@ -514,7 +623,7 @@ def _scroll(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
 
 
 def _drag(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
-    window = _find_window(args["title"])
+    window = _window_from_args(args)
     rect = window.rectangle()
     start = (int(args["start_x"]), int(args["start_y"]))
     end = (int(args["end_x"]), int(args["end_y"]))

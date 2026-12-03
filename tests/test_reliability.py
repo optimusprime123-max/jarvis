@@ -283,6 +283,97 @@ class PrivacyAndToolTests(unittest.TestCase):
         self.assertTrue(registry.get("browser.open_in_new_tab").approval_required)
         self.assertTrue(registry.get("browser.select_tab").approval_required)
 
+    def test_desktop_window_target_can_use_exact_handle_and_process_guard(self) -> None:
+        first = SimpleNamespace(
+            handle=101,
+            element_info=SimpleNamespace(process_id=10, class_name="Notepad"),
+            window_text=lambda: "Untitled - Notepad",
+        )
+        second = SimpleNamespace(
+            handle=202,
+            element_info=SimpleNamespace(process_id=20, class_name="Notepad"),
+            window_text=lambda: "Untitled - Notepad",
+            descendants=lambda: [],
+        )
+        alias = SimpleNamespace(
+            handle=101,
+            element_info=SimpleNamespace(process_id=10, class_name="Notepad"),
+            window_text=lambda: "Duplicate UIA wrapper - Notepad",
+        )
+        desktop = SimpleNamespace(windows=lambda visible_only: [first, alias, second])
+        with patch("jarvis.tools.desktop._desktop", return_value=desktop):
+            with self.assertRaisesRegex(LookupError, "exact hwnd"):
+                desktop_tools._find_window("Notepad")
+            self.assertIs(desktop_tools._find_window(hwnd=202, process_id=20), second)
+            self.assertIs(desktop_tools._find_window("stale title", hwnd=202, process_id=20), second)
+            self.assertIs(desktop_tools._find_window(process_id=10), first)
+            with self.assertRaisesRegex(LookupError, "No visible window"):
+                desktop_tools._find_window(hwnd=202, process_id=10)
+            with self.assertRaisesRegex(ValueError, "Provide hwnd"):
+                desktop_tools._find_window()
+            listed = desktop_tools._list_windows({}, None)
+            self.assertEqual(
+                [(row["hwnd"], row["process_id"]) for row in listed["windows"]],
+                [(101, 10), (202, 20)],
+            )
+
+            with patch("jarvis.tools.desktop._find_window", return_value=second) as find:
+                desktop_tools._inspect_window({"hwnd": 202}, None)
+            find.assert_called_once_with(None, hwnd=202)
+
+        registry = ToolRegistry()
+        desktop_tools.install_desktop_tools(registry)
+        target_schema = registry.get("desktop.observe_window").parameters
+        self.assertIn("hwnd", target_schema["properties"])
+        self.assertNotIn("title", target_schema.get("required", []))
+
+    def test_desktop_shortcuts_use_pywinauto_modifier_syntax(self) -> None:
+        window = SimpleNamespace(window_text=lambda: "Editor", set_focus=Mock())
+        keyboard = ModuleType("pywinauto.keyboard")
+        keyboard.send_keys = Mock()
+        pywinauto = ModuleType("pywinauto")
+        with patch("jarvis.tools.desktop._find_window", return_value=window), patch.dict(
+            sys.modules,
+            {"pywinauto": pywinauto, "pywinauto.keyboard": keyboard},
+        ):
+            desktop_tools._press_keys({"title": "Editor", "keys": "CTRL+S"}, None)
+            desktop_tools._press_keys({"title": "Editor", "keys": "CTRL+SHIFT+A"}, None)
+            desktop_tools._press_keys({"title": "Editor", "keys": "CTRL+ENTER"}, None)
+
+        self.assertEqual(
+            [call.args[0] for call in keyboard.send_keys.call_args_list],
+            ["^s", "^+a", "^{ENTER}"],
+        )
+
+    def test_browser_window_target_can_use_exact_handle_and_process_guard(self) -> None:
+        first = SimpleNamespace(
+            handle=101,
+            element_info=SimpleNamespace(process_id=10),
+            window_text=lambda: "Project - Browser",
+        )
+        second = SimpleNamespace(
+            handle=202,
+            element_info=SimpleNamespace(process_id=20),
+            window_text=lambda: "Project - Browser",
+        )
+        with patch(
+            "jarvis.tools.browser._browser_windows",
+            return_value=[(first, "chrome.exe", 10), (second, "msedge.exe", 20)],
+        ):
+            with self.assertRaisesRegex(LookupError, "exact hwnd"):
+                browser_tools._find_browser_window("Project")
+            selected, browser = browser_tools._find_browser_window(hwnd=202, process_id=20)
+            stale_title_selected, _ = browser_tools._find_browser_window("stale title", hwnd=202, process_id=20)
+        self.assertIs(selected, second)
+        self.assertIs(stale_title_selected, second)
+        self.assertEqual(browser, "msedge.exe")
+
+        registry = ToolRegistry()
+        browser_tools.install_browser_tools(registry)
+        target_schema = registry.get("browser.observe").parameters
+        self.assertIn("hwnd", target_schema["properties"])
+        self.assertNotIn("title", target_schema.get("required", []))
+
     def test_online_tools_require_separate_sharing_grants(self) -> None:
         private_online = MissionPrivacy("online", prompt_approved_for_cloud=True)
         shared_online = MissionPrivacy(
@@ -737,6 +828,7 @@ class PrivacyAndToolTests(unittest.TestCase):
 
     def test_browser_listing_filters_by_executable_and_caps_results(self) -> None:
         chrome = SimpleNamespace(
+            handle=1001,
             element_info=SimpleNamespace(process_id=10),
             window_text=lambda: "Project - Google Chrome",
         )
@@ -754,6 +846,7 @@ class PrivacyAndToolTests(unittest.TestCase):
         self.assertEqual(result["count"], 1)
         self.assertEqual(result["windows"][0]["title"], "Project - Google Chrome")
         self.assertEqual(result["windows"][0]["process"], "chrome.exe")
+        self.assertEqual(result["windows"][0]["hwnd"], 1001)
 
     def test_browser_inspection_redacts_url_secrets_and_bounds_accessible_controls(self) -> None:
         rect = SimpleNamespace(left=0, top=0, right=100, bottom=20)
@@ -4386,6 +4479,67 @@ class MissionRecoveryAndResourceTests(unittest.TestCase):
         self.assertIn("without claiming completion", result.text)
         self.assertTrue(any(
             event["kind"] == "mission_paused" and event["details"].get("reason") == "empty_model_response"
+            for event in events
+        ))
+
+    def test_declined_approval_stops_the_batch_without_retrying_or_running_later_calls(self) -> None:
+        class DenialProvider:
+            def __init__(self) -> None:
+                self.requests: list[ModelRequest] = []
+
+            def complete(self, request: ModelRequest) -> ModelResponse:
+                self.requests.append(request)
+                return ModelResponse(tool_calls=[
+                    ToolCall("denied-action", "test.approved_action", {}),
+                    ToolCall("after-denial", "test.read", {}),
+                ])
+
+        later_calls = 0
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = make_settings(base / "data", (base,))
+            provider_settings = ProviderSettings("fake", "local", "http://127.0.0.1", "fake-model", "", 5)
+            provider = DenialProvider()
+            registry = ToolRegistry()
+            registry.add(Tool(
+                name="test.approved_action",
+                description="A state-changing action that requires user approval",
+                parameters={"type": "object", "properties": {}, "additionalProperties": False},
+                sensitivity="desktop_action",
+                execute=lambda _args, _context: {"changed": True},
+                approval_required=True,
+            ))
+
+            def read(_args: dict[str, Any], _context: ToolContext) -> dict[str, bool]:
+                nonlocal later_calls
+                later_calls += 1
+                return {"read": True}
+
+            registry.add(Tool(
+                name="test.read",
+                description="A harmless later call in the same batch",
+                parameters={"type": "object", "properties": {}, "additionalProperties": False},
+                sensitivity="public",
+                execute=read,
+            ))
+            with StateStore(settings.database_path) as store:
+                runner = MissionRunner(settings, store, "test", provider_settings, lambda *_: False, registry, provider)
+                result = runner.start("Complete the requested operation")
+                mission = store.load_mission(result.mission_id)
+                events = store.list_mission_events(result.mission_id, 50)
+
+        tool_messages = [message for message in mission["messages"] if message.get("role") == "tool"]
+        self.assertEqual(result.status, "paused")
+        self.assertEqual(mission["status"], "paused")
+        self.assertIn("approval", result.text)
+        self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(result.tool_calls, 1)
+        self.assertEqual(later_calls, 0)
+        self.assertEqual(len(tool_messages), 2)
+        skipped = json.loads(tool_messages[1]["content"])
+        self.assertEqual(skipped["status"], "skipped")
+        self.assertTrue(any(
+            event["kind"] == "mission_paused" and event["details"].get("reason") == "approval_declined"
             for event in events
         ))
 

@@ -13,6 +13,12 @@ from urllib.parse import urlsplit, urlunsplit
 from jarvis.tools.registry import Tool, ToolContext, ToolRegistry
 from jarvis.tools.screenshots import capture_window_image
 from jarvis.tools.uia_controls import set_named_edit_value
+from jarvis.tools.desktop import (
+    _validate_window_target,
+    _window_hwnd,
+    _window_matches,
+    add_window_target_parameters,
+)
 
 
 SUPPORTED_BROWSERS = {
@@ -179,6 +185,10 @@ def install_browser_tools(registry: ToolRegistry) -> None:
         execute=_select_tab,
         approval_required=True,
     ))
+    add_window_target_parameters(registry, (
+        "browser.inspect", "browser.observe", "browser.capture_window", "browser.click_link", "browser.fill_field",
+        "browser.navigate", "browser.open_in_new_tab", "browser.select_tab",
+    ))
 
 
 def _browser_windows() -> list[tuple[Any, str, int]]:
@@ -186,11 +196,17 @@ def _browser_windows() -> list[tuple[Any, str, int]]:
     from jarvis.tools.desktop import _desktop
 
     result: list[tuple[Any, str, int]] = []
+    seen_hwnds: set[int] = set()
     for window in _desktop().windows(visible_only=True):
         try:
             process_id = int(window.element_info.process_id)
             process_name = _process_image_name(process_id)
             if process_name in SUPPORTED_BROWSERS:
+                hwnd = _window_hwnd(window)
+                if hwnd is not None:
+                    if hwnd in seen_hwnds:
+                        continue
+                    seen_hwnds.add(hwnd)
                 result.append((window, process_name, process_id))
         except Exception:
             continue
@@ -230,27 +246,53 @@ def _list_windows(_args: dict[str, Any], _context: ToolContext) -> dict[str, Any
     for window, process, process_id in _browser_windows():
         title = _window_title(window)
         if title:
-            windows.append({"title": title[:300], "process": process, "process_id": process_id})
+            windows.append({
+                "title": title[:300],
+                "process": process,
+                "process_id": process_id,
+                "hwnd": _window_hwnd(window),
+            })
     return {"windows": windows[:100], "count": min(len(windows), 100)}
 
 
-def _find_browser_window(title: str) -> tuple[Any, str]:
-    needle = title.strip().casefold()
+def _find_browser_window(
+    title: str | None = None,
+    *,
+    hwnd: int | None = None,
+    process_id: int | None = None,
+) -> tuple[Any, str]:
+    _validate_window_target(title, hwnd, process_id)
     matches = [
         (window, process)
         for window, process, _process_id in _browser_windows()
-        if needle in _window_title(window).casefold()
+        if _window_matches(window, title, hwnd, process_id)
     ]
     if not matches:
-        raise LookupError(f"No visible browser window matched {title!r}.")
+        identity = {key: value for key, value in (("hwnd", hwnd), ("process_id", process_id), ("title", title)) if value is not None}
+        raise LookupError(f"No visible browser window matched the supplied identity {identity}.")
     if len(matches) > 1:
-        names = [_window_title(window)[:300] for window, _process in matches[:8]]
-        raise LookupError(f"Browser window title is ambiguous; use a more specific title. Matches: {names}")
+        choices = []
+        for window, _process in matches[:8]:
+            try:
+                choices.append({
+                    "title": _window_title(window)[:250],
+                    "process_id": int(window.element_info.process_id),
+                    "hwnd": _window_hwnd(window),
+                })
+            except (AttributeError, TypeError, ValueError, OSError):
+                continue
+        raise LookupError(f"Browser window target is ambiguous; select an exact hwnd: {choices}")
     return matches[0]
 
 
+def _browser_window_from_args(args: dict[str, Any]) -> tuple[Any, str]:
+    if args.get("hwnd") is None:
+        return _find_browser_window(args.get("title"))
+    return _find_browser_window(args.get("title"), hwnd=args["hwnd"])
+
+
 def _inspect(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
-    window, process = _find_browser_window(args["title"])
+    window, process = _browser_window_from_args(args)
     limit = max(1, min(int(args.get("limit", 60)), 100))
     return {
         "window": _window_title(window)[:300],
@@ -377,7 +419,7 @@ def _observe(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
     include_page_text = args.get("include_page_text", False)
     if not isinstance(include_page_text, bool):
         raise ValueError("include_page_text must be a boolean.")
-    window, process = _find_browser_window(args["title"])
+    window, process = _browser_window_from_args(args)
     title = _window_title(window)[:300]
     limit = max(1, min(int(args.get("limit", 60)), 100))
     include_screenshot = bool(args.get("include_screenshot", False))
@@ -444,7 +486,7 @@ def _observe(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
 
 
 def _capture_window(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
-    window, process = _find_browser_window(args["title"])
+    window, process = _browser_window_from_args(args)
     return {
         "captured": True,
         "window": _window_title(window)[:300],
@@ -454,7 +496,7 @@ def _capture_window(args: dict[str, Any], _context: ToolContext) -> dict[str, An
 
 
 def _click_link(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
-    window, _process = _find_browser_window(args["title"])
+    window, _process = _browser_window_from_args(args)
     needle = args["link"].strip().casefold()
     matches = []
     for control in window.descendants():
@@ -479,7 +521,7 @@ def _click_link(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
 
 
 def _fill_field(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
-    window, process = _find_browser_window(args["title"])
+    window, process = _browser_window_from_args(args)
     field_result = set_named_edit_value(window, args["field"], args["value"], label="browser text field")
     return {
         "filled": args["field"],
@@ -530,7 +572,7 @@ def _open_in_new_tab(args: dict[str, Any], _context: ToolContext) -> dict[str, A
 
 def _navigate_browser_window(args: dict[str, Any], *, open_in_new_tab: bool) -> dict[str, Any]:
     url = _validated_http_url(args["url"])
-    window, process = _find_browser_window(args["title"])
+    window, process = _browser_window_from_args(args)
     window.set_focus()
     from pywinauto.keyboard import send_keys
 
@@ -552,7 +594,7 @@ def _select_tab(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
     tab_name = args["tab"].strip()
     if not tab_name:
         raise ValueError("A browser tab name is required.")
-    window, process = _find_browser_window(args["title"])
+    window, process = _browser_window_from_args(args)
     needle = tab_name.casefold()
     matches = []
     for control in window.descendants():
