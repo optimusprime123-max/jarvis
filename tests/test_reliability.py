@@ -3146,6 +3146,87 @@ os._exit(0)
                 self.assertEqual(undone["undone"], "edit")
                 self.assertEqual(path.read_bytes(), b"# Changed outside Jarvis\r\n")
 
+    def test_docx_artifact_creation_is_approved_never_overwrites_and_round_trips_content(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root = base / "granted"
+            root.mkdir()
+            destination = root / "quarterly-brief.docx"
+            settings = make_settings(base / "data", (root,))
+            registry = ToolRegistry()
+            install_file_tools(registry)
+            tool = registry.get("files.create_docx")
+            self.assertIsNotNone(tool)
+            self.assertTrue(tool.approval_required)
+            markdown = (
+                "# Quarterly Launch Brief\n\n"
+                "## Summary\n"
+                "The **local-first** release is ready for `review`. See [the source](https://example.org/brief).\n\n"
+                "## Workstreams\n"
+                "- Research current requirements\n"
+                "- Verify the deliverable\n\n"
+                "## Release gates\n"
+                "1. Tests pass\n"
+                "2. Reviewer accepts the brief\n\n"
+                "> Publishing still needs user approval.\n\n"
+                "| Gate | Status |\n"
+                "| :--- | :---: |\n"
+                "| tests | passed |\n"
+                "| source\|review | ready |\n"
+            )
+
+            with StateStore(settings.database_path) as store:
+                mission_id = store.create_mission("Create a Word brief", "local", {"locality": "local"}, [])
+                context = ToolContext(settings, store, MissionPrivacy("local"), mission_id)
+                denied = registry.execute(
+                    "files.create_docx", {"path": str(destination), "content": markdown},
+                    context, lambda _tool, _args: False,
+                )
+                self.assertEqual(denied["status"], "denied")
+                self.assertFalse(destination.exists())
+
+                created = registry.execute(
+                    "files.create_docx", {"path": str(destination), "content": markdown},
+                    context, lambda _tool, _args: True,
+                )
+                self.assertEqual(created["created"], str(destination.resolve()))
+                self.assertEqual(created["format"], "docx")
+                self.assertTrue(created["verification"]["ooxml_package_structure_valid"])
+                self.assertTrue(created["verification"]["text_round_trip"])
+                self.assertEqual(created["sha256"], hashlib.sha256(destination.read_bytes()).hexdigest())
+
+                extracted = extract_text(destination, 1_000_000)
+                for expected in (
+                    "Quarterly Launch Brief", "local-first", "review", "Research current requirements",
+                    "Reviewer accepts the brief", "Publishing still needs user approval", "source", "ready",
+                    "https://example.org/brief",
+                ):
+                    self.assertIn(expected, extracted)
+                with self.assertRaisesRegex(FileExistsError, "Refusing to overwrite"):
+                    registry.execute(
+                        "files.create_docx", {"path": str(destination), "content": "Changed"},
+                        context, lambda _tool, _args: True,
+                    )
+                with self.assertRaisesRegex(ValueError, r"\.docx destination"):
+                    registry.execute(
+                        "files.create_docx", {"path": str(root / "wrong.txt"), "content": "Text"},
+                        context, lambda _tool, _args: True,
+                    )
+                with self.assertRaisesRegex(ValueError, "XML cannot represent"):
+                    registry.execute(
+                        "files.create_docx", {"path": str(root / "invalid.docx"), "content": "Bad\x01text"},
+                        context, lambda _tool, _args: True,
+                    )
+                self.assertFalse((root / "wrong.txt").exists())
+                self.assertFalse((root / "invalid.docx").exists())
+
+                fallback = root / "plain-note.docx"
+                registry.execute(
+                    "files.create_docx", {"path": str(fallback), "content": "A short body without a heading."},
+                    context, lambda _tool, _args: True,
+                )
+                self.assertIn("plain note", extract_text(fallback, 1_000_000))
+
     def test_text_undo_refuses_post_edit_user_changes_and_recovers_journal_failure(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)

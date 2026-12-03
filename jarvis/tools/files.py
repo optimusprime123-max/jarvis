@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from jarvis.config import Settings
+from jarvis.documents import MAX_DOCX_BYTES, build_docx_markdown, validate_docx_package, verify_markdown_text
 from jarvis.storage import StateStore
 from jarvis.tools.registry import Tool, ToolContext, ToolRegistry
 
@@ -123,6 +124,29 @@ def install_file_tools(registry: ToolRegistry) -> None:
             },
             sensitivity="local_file",
             execute=_create_text,
+            approval_required=True,
+        )
+    )
+    registry.add(
+        Tool(
+            name="files.create_docx",
+            description=(
+                "Create a new Microsoft Word .docx artifact from Markdown inside a granted folder. Supports headings, "
+                "paragraphs, bold/italic/inline code, lists, blockquotes, links as visible URLs, and simple tables. "
+                "The generated OOXML package structure and extracted text are checked before the file is published. "
+                "It never overwrites and always asks for approval."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "content": {"type": "string", "minLength": 1, "maxLength": 500_000},
+                },
+                "required": ["path", "content"],
+                "additionalProperties": False,
+            },
+            sensitivity="local_file",
+            execute=_create_docx,
             approval_required=True,
         )
     )
@@ -1343,3 +1367,64 @@ def _create_text(args: dict, context: ToolContext) -> dict:
             pass
         raise
     return {"created": str(path), "bytes": path.stat().st_size}
+
+
+def _create_docx(args: dict, context: ToolContext) -> dict[str, Any]:
+    path = resolve_granted_path(
+        args["path"],
+        context.settings.allowed_roots,
+        for_write=True,
+        excluded_directories=context.settings.excluded_directories,
+    )
+    if path.suffix.casefold() != ".docx":
+        raise ValueError("files.create_docx requires a .docx destination path.")
+    if path.exists():
+        raise FileExistsError(f"Refusing to overwrite existing file: {path}")
+
+    payload = build_docx_markdown(str(args["content"]), path.stem)
+    validate_docx_package(payload)
+    extracted = extract_text_bytes(path, payload, MAX_DOCX_BYTES)
+    if not verify_markdown_text(str(args["content"]), extracted):
+        raise ValueError("The generated Word document did not preserve the Markdown text during read-back verification.")
+    digest = hashlib.sha256(payload).hexdigest()
+
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    descriptor = os.open(path, flags, 0o600)
+    identity = os.fstat(descriptor)
+    try:
+        with os.fdopen(descriptor, "w+b") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.seek(0)
+            persisted = stream.read(MAX_DOCX_BYTES + 1)
+            if len(persisted) > MAX_DOCX_BYTES:
+                raise OSError("The Word document exceeds the post-write verification limit.")
+            persisted_digest = hashlib.sha256(persisted).hexdigest()
+            if persisted_digest != digest:
+                raise OSError("The Word document changed during post-write verification.")
+    except Exception:
+        try:
+            current = path.stat()
+            if current.st_dev == identity.st_dev and current.st_ino == identity.st_ino:
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    current = path.stat()
+    if current.st_dev != identity.st_dev or current.st_ino != identity.st_ino:
+        raise OSError("The Word document path changed during post-write verification; the new path target was left in place.")
+    return {
+        "created": str(path),
+        "format": "docx",
+        "bytes": len(persisted),
+        "sha256": persisted_digest,
+        "verification": {
+            "ooxml_package_structure_valid": True,
+            "text_round_trip": True,
+            "extracted_text_sha256": hashlib.sha256(extracted.encode("utf-8")).hexdigest(),
+        },
+    }
