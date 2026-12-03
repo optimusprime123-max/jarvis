@@ -22,7 +22,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, call, patch
 
-from jarvis.agent import MissionRunner, MissionResult
+from jarvis.agent import MissionRunner, MissionResult, build_system_prompt
 import jarvis.cli as cli_module
 from jarvis.cli import _approval_prompt, main
 from jarvis.config import (
@@ -31,6 +31,7 @@ from jarvis.config import (
     DEFAULT_MAX_MISSION_MODEL_REQUESTS,
     DEFAULT_MAX_MISSION_MODEL_TOKENS,
     DEFAULT_MAX_MODEL_OUTPUT_TOKENS,
+    DEFAULT_MAX_TOOL_ROUNDS,
     ConfigError,
     ProviderSettings,
     Settings,
@@ -1802,6 +1803,16 @@ class AgentSwarmTests(unittest.TestCase):
 
 
 class ConfigUpgradeTests(unittest.TestCase):
+    def test_new_config_uses_expanded_model_round_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config = initialize_config(Path(temp) / "data")
+            settings = load_settings(config)
+            raw = json.loads(config.read_text(encoding="utf-8"))
+
+        self.assertEqual(DEFAULT_MAX_TOOL_ROUNDS, 40)
+        self.assertEqual(raw["max_tool_rounds"], 40)
+        self.assertEqual(settings.max_tool_rounds, 40)
+
     def test_unversioned_config_migrates_and_adds_claude_alias_without_losing_settings(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             config = initialize_config(Path(temp) / "data")
@@ -1828,6 +1839,7 @@ class ConfigUpgradeTests(unittest.TestCase):
             config = initialize_config(Path(temp) / "data")
             raw = json.loads(config.read_text(encoding="utf-8"))
             raw["config_version"] = 3
+            raw["max_tool_rounds"] = 13
             for key in ("max_mission_model_tokens", "max_mission_model_requests", "max_model_output_tokens"):
                 raw.pop(key, None)
             config.write_text(json.dumps(raw), encoding="utf-8")
@@ -1839,6 +1851,8 @@ class ConfigUpgradeTests(unittest.TestCase):
             self.assertEqual(settings.max_mission_model_tokens, DEFAULT_MAX_MISSION_MODEL_TOKENS)
             self.assertEqual(settings.max_mission_model_requests, DEFAULT_MAX_MISSION_MODEL_REQUESTS)
             self.assertEqual(settings.max_model_output_tokens, DEFAULT_MAX_MODEL_OUTPUT_TOKENS)
+            self.assertEqual(settings.max_tool_rounds, 13)
+            self.assertEqual(migrated["max_tool_rounds"], 13)
             self.assertEqual(settings.search_adapter, "duckduckgo-html")
 
     def test_config_v4_migrates_to_search_provider_defaults(self) -> None:
@@ -1853,7 +1867,22 @@ class ConfigUpgradeTests(unittest.TestCase):
 
             self.assertEqual(settings.search_adapter, "duckduckgo-html")
             self.assertEqual(settings.search_base_url, "")
-            self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["config_version"], 5)
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["config_version"], CONFIG_SCHEMA_VERSION)
+
+    def test_config_v5_migrates_only_the_legacy_round_default(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config = initialize_config(Path(temp) / "data")
+            raw = json.loads(config.read_text(encoding="utf-8"))
+            raw["config_version"] = 5
+            raw["max_tool_rounds"] = 12
+            config.write_text(json.dumps(raw), encoding="utf-8")
+
+            settings = load_settings(config)
+            migrated = json.loads(config.read_text(encoding="utf-8"))
+
+        self.assertEqual(settings.max_tool_rounds, DEFAULT_MAX_TOOL_ROUNDS)
+        self.assertEqual(migrated["max_tool_rounds"], DEFAULT_MAX_TOOL_ROUNDS)
+        self.assertEqual(migrated["config_version"], CONFIG_SCHEMA_VERSION)
 
     def test_config_accepts_loopback_searxng_and_rejects_remote_plain_http(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -4198,12 +4227,28 @@ class MissionRecoveryAndResourceTests(unittest.TestCase):
                 saved = store.load_mission(mission_id)["messages"]
 
             self.assertEqual(result.status, "completed")
-            self.assertIn("mission.set_plan", provider.requests[0].messages[0]["content"])
-            self.assertIn("mission.schedule_resume", provider.requests[0].messages[0]["content"])
+            self.assertNotIn("mission.set_plan", provider.requests[0].messages[0]["content"])
+            self.assertNotIn("mission.schedule_resume", provider.requests[0].messages[0]["content"])
             self.assertEqual(saved[0]["content"], provider.requests[0].messages[0]["content"])
             self.assertTrue(any("older follow-up" in str(item.get("content")) for item in provider.requests[0].messages))
             self.assertFalse(any("x" * 1_000 in str(item.get("content")) for item in provider.requests[0].messages))
             self.assertIn("x" * 1_000, saved[3]["content"])
+
+    def test_system_prompt_only_includes_guidance_for_enabled_tools(self) -> None:
+        minimal = build_system_prompt({"test.echo"}, "local, no web or shared files")
+        scoped = build_system_prompt(
+            {"mission.set_plan", "mission.update_step", "desktop.wait_for_control", "files.read"},
+            "local, granted files and desktop",
+        )
+
+        self.assertNotIn("research", minimal)
+        self.assertNotIn("memory", minimal)
+        self.assertNotIn("workers", minimal)
+        self.assertIn("Short, direct tasks need no plan", scoped)
+        self.assertIn("desktop.wait_for_control", scoped)
+        self.assertIn("files.read", scoped)
+        self.assertNotIn("research", scoped)
+        self.assertNotIn("memory", scoped)
 
     def test_scheduled_resume_delivers_its_instruction_once_with_mission_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

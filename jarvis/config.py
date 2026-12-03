@@ -9,10 +9,11 @@ from pathlib import Path
 from typing import Any
 
 
-CONFIG_SCHEMA_VERSION = 5
+CONFIG_SCHEMA_VERSION = 6
 DEFAULT_CONTEXT_WINDOW_TOKENS = 32_768
 MIN_CONTEXT_WINDOW_TOKENS = 4_096
 MAX_CONTEXT_WINDOW_TOKENS = 2_000_000
+DEFAULT_MAX_TOOL_ROUNDS = 40
 DEFAULT_MAX_MISSION_MODEL_TOKENS = 300_000
 DEFAULT_MAX_MISSION_MODEL_REQUESTS = 96
 DEFAULT_MAX_MODEL_OUTPUT_TOKENS = 4_096
@@ -114,7 +115,7 @@ def _default_document(data_dir: Path) -> dict[str, Any]:
         "excluded_directories": list(DEFAULT_EXCLUDES),
         "max_index_file_bytes": 2_000_000,
         "max_read_bytes": 1_000_000,
-        "max_tool_rounds": 12,
+        "max_tool_rounds": DEFAULT_MAX_TOOL_ROUNDS,
         "max_mission_model_tokens": DEFAULT_MAX_MISSION_MODEL_TOKENS,
         "max_mission_model_requests": DEFAULT_MAX_MISSION_MODEL_REQUESTS,
         "max_model_output_tokens": DEFAULT_MAX_MODEL_OUTPUT_TOKENS,
@@ -306,7 +307,7 @@ def load_settings(config_path: Path | None = None) -> Settings:
 
     max_index = max(1_024, min(int(raw.get("max_index_file_bytes", 2_000_000)), 64_000_000))
     max_read = max(1_024, min(int(raw.get("max_read_bytes", 1_000_000)), 16_000_000))
-    max_rounds = max(1, min(int(raw.get("max_tool_rounds", 12)), 64))
+    max_rounds = max(1, min(int(raw.get("max_tool_rounds", DEFAULT_MAX_TOOL_ROUNDS)), 64))
     max_mission_tokens = _bounded_int(
         raw.get("max_mission_model_tokens", DEFAULT_MAX_MISSION_MODEL_TOKENS),
         "max_mission_model_tokens",
@@ -414,6 +415,13 @@ def _migrate_config_document(raw: dict[str, Any]) -> tuple[dict[str, Any], bool]
             document.setdefault("search", {"adapter": "duckduckgo-html", "base_url": ""})
             document["config_version"] = 5
             version = 5
+            changed = True
+        elif version == 5:
+            # Raise the prior shipped default without changing user-selected round budgets.
+            if document.get("max_tool_rounds") == 12:
+                document["max_tool_rounds"] = DEFAULT_MAX_TOOL_ROUNDS
+            document["config_version"] = 6
+            version = 6
             changed = True
         else:  # pragma: no cover - protects future version additions
             raise ConfigError(f"No config migration is available from version {version}.")
