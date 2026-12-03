@@ -22,7 +22,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, call, patch
 
-from jarvis.agent import MissionRunner, MissionResult, build_system_prompt
+from jarvis.agent import MissionRunner, MissionResult, _tool_failure_kind, build_system_prompt
 import jarvis.cli as cli_module
 from jarvis.cli import _approval_prompt, main
 from jarvis.config import (
@@ -4342,6 +4342,62 @@ class MissionRecoveryAndResourceTests(unittest.TestCase):
             for event in events
         ))
 
+    def test_structured_tool_failures_trigger_recovery_without_success_evidence(self) -> None:
+        class RecoveryProvider:
+            def __init__(self) -> None:
+                self.requests: list[ModelRequest] = []
+
+            def complete(self, request: ModelRequest) -> ModelResponse:
+                self.requests.append(request)
+                if len(self.requests) == 1:
+                    return ModelResponse(tool_calls=[ToolCall("exit-seven", "test.command", {})])
+                if len(self.requests) == 2:
+                    return ModelResponse(text="The command did not work.")
+                if len(self.requests) == 3:
+                    return ModelResponse(tool_calls=[ToolCall("exit-zero", "test.command", {})])
+                return ModelResponse(text="The command completed successfully.")
+
+        outcomes = iter((
+            {"success": False, "failure_kind": "nonzero_exit", "return_code": 7, "timed_out": False},
+            {"success": True, "failure_kind": None, "return_code": 0, "timed_out": False},
+        ))
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = make_settings(base / "data", (base,))
+            provider_settings = ProviderSettings("fake", "local", "http://127.0.0.1", "fake-model", "", 5)
+            provider = RecoveryProvider()
+            registry = ToolRegistry()
+            registry.add(Tool(
+                name="test.command",
+                description="Run an approved command",
+                parameters={"type": "object", "properties": {}, "additionalProperties": False},
+                sensitivity="local_execution",
+                execute=lambda _args, _context: next(outcomes),
+                approval_required=True,
+            ))
+            with StateStore(settings.database_path) as store:
+                runner = MissionRunner(settings, store, "test", provider_settings, lambda *_: True, registry, provider)
+                result = runner.start("Run the command and verify its outcome")
+                events = store.list_mission_events(result.mission_id, 50)
+
+        self.assertEqual(result.status, "completed")
+        self.assertIn("Treat the error as a recoverable condition", provider.requests[1].messages[0]["content"])
+        failed = [event for event in events if event["kind"] == "tool_failure_detected"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["details"]["failure_kind"], "nonzero_exit")
+        saved_results = [event for event in events if event["kind"] == "tool_result_saved"]
+        self.assertEqual(len(saved_results), 1)
+        self.assertEqual(saved_results[0]["details"]["call_id"], "exit-zero")
+
+    def test_tool_failure_classifier_covers_structured_outcomes_but_not_denials(self) -> None:
+        self.assertEqual(_tool_failure_kind({"return_code": 3, "timed_out": False}), "nonzero_exit")
+        self.assertEqual(_tool_failure_kind({"timed_out": True, "return_code": -9}), "timeout")
+        self.assertEqual(_tool_failure_kind({"verified": False}), "verification_failed")
+        self.assertEqual(_tool_failure_kind({"status": "unavailable"}), "unavailable")
+        self.assertIsNone(_tool_failure_kind({"status": "denied"}))
+        self.assertIsNone(_tool_failure_kind({"status": ["unexpected", "shape"]}))
+
     def test_scheduled_resume_delivers_its_instruction_once_with_mission_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
@@ -4559,6 +4615,8 @@ class MissionRecoveryAndResourceTests(unittest.TestCase):
                 "cwd": str(root),
                 "timeout_seconds": 10,
             }, context)
+            self.assertTrue(result["success"])
+            self.assertIsNone(result["failure_kind"])
             self.assertEqual(result["return_code"], 0)
             self.assertFalse(result["timed_out"])
             self.assertIn("[OUTPUT TRUNCATED BY JARVIS]", result["output"])
@@ -4575,7 +4633,25 @@ class MissionRecoveryAndResourceTests(unittest.TestCase):
                 "cwd": str(root),
                 "timeout_seconds": 1,
             }, context)
+            self.assertFalse(result["success"])
+            self.assertEqual(result["failure_kind"], "timeout")
             self.assertTrue(result["timed_out"])
+
+    def test_local_command_nonzero_exit_is_reported_as_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = make_settings(root / "data", (root,))
+            context = SimpleNamespace(settings=settings)
+            result = _run_command({
+                "executable": sys.executable,
+                "arguments": ["-c", "raise SystemExit(7)"],
+                "cwd": str(root),
+                "timeout_seconds": 10,
+            }, context)
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["failure_kind"], "nonzero_exit")
+        self.assertEqual(result["return_code"], 7)
 
 
 if __name__ == "__main__":

@@ -413,10 +413,18 @@ class MissionRunner:
                     if isinstance(result, dict) and "_jarvis_image_attachment" in result:
                         visible_result = dict(result)
                         image_attachment = visible_result.pop("_jarvis_image_attachment")
-                    if _is_tool_failure(visible_result):
+                    failure_kind = _tool_failure_kind(visible_result)
+                    if failure_kind:
                         pending_tool_failure = call.name
                         messages[0]["content"] = base_system_prompt + " " + _TOOL_RECOVERY_PROMPT
-                    elif completion_event_id is not None and not call.name.startswith(("mission.", "memory.")):
+                        if completion_event_id is not None:
+                            self.store.add_event(mission_id, "tool_failure_detected", {
+                                "tool": call.name,
+                                "call_id": call_id,
+                                "failure_kind": failure_kind,
+                            })
+                            completion_event_id = None
+                    elif completion_event_id is not None and not call.name.startswith("mission."):
                         pending_tool_failure = None
                         recovery_attempts = 0
                         messages[0]["content"] = base_system_prompt
@@ -618,12 +626,33 @@ class MissionRunner:
         return messages
 
 
-def _is_tool_failure(result: Any) -> bool:
-    return (
-        isinstance(result, dict)
-        and set(result) == {"error"}
-        and isinstance(result.get("error"), str)
-    )
+def _tool_failure_kind(result: Any) -> str | None:
+    if not isinstance(result, dict):
+        return None
+    if isinstance(result.get("error"), str) and result["error"]:
+        return "error"
+    if result.get("timed_out") is True:
+        return "timeout"
+    return_code = result.get("return_code")
+    if isinstance(return_code, int) and not isinstance(return_code, bool) and return_code != 0:
+        return "nonzero_exit"
+    if result.get("success") is False or result.get("ok") is False:
+        return "reported_failure"
+    if result.get("verified") is False:
+        return "verification_failed"
+    status = result.get("status")
+    if isinstance(status, str) and status in {"failed", "error", "unavailable", "not_found", "conflict", "timeout"}:
+        return str(status)
+    workers = result.get("workers")
+    if (
+        isinstance(workers, list)
+        and workers
+        and type(result.get("completed")) is int
+        and result.get("completed") == 0
+        and all(isinstance(worker, dict) and (worker.get("status") == "failed" or worker.get("error")) for worker in workers)
+    ):
+        return "all_workers_failed"
+    return None
 
 
 def _pending_tool_failure(messages: list[dict[str, Any]]) -> str | None:
@@ -642,12 +671,12 @@ def _pending_tool_failure(messages: list[dict[str, Any]]) -> str | None:
             result = json.loads(content)
         except (json.JSONDecodeError, TypeError):
             continue
-        if _is_tool_failure(result):
+        if _tool_failure_kind(result):
             pending = name
         elif (
             isinstance(result, dict)
             and result.get("status") != "denied"
-            and not name.startswith(("mission.", "memory."))
+            and not name.startswith("mission.")
         ):
             pending = None
     return pending

@@ -18,7 +18,8 @@ def install_system_tools(registry: ToolRegistry) -> None:
         name="system.run_command",
         description=(
             "Run one local executable with explicit argument strings, from a folder inside a Jarvis-granted root. "
-            "There is no implicit shell expansion. This is powerful and always asks the user to approve the exact command."
+            "There is no implicit shell expansion. The result marks nonzero exit codes and timeouts as failures. "
+            "This is powerful and always asks the user to approve the exact command."
         ),
         parameters={
             "type": "object",
@@ -103,7 +104,14 @@ def _run_command(args: dict[str, Any], context: ToolContext) -> dict[str, Any]:
     output = output_bytes.decode("utf-8", errors="replace")
     if was_truncated:
         output += "\n[OUTPUT TRUNCATED BY JARVIS]"
-    return {"return_code": return_code, "output": output, "timed_out": timed_out}
+    failure_kind = "timeout" if timed_out else "nonzero_exit" if return_code != 0 else None
+    return {
+        "success": failure_kind is None,
+        "failure_kind": failure_kind,
+        "return_code": return_code,
+        "output": output,
+        "timed_out": timed_out,
+    }
 
 
 def _minimal_environment() -> dict[str, str]:
