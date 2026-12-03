@@ -4250,6 +4250,98 @@ class MissionRecoveryAndResourceTests(unittest.TestCase):
         self.assertNotIn("research", scoped)
         self.assertNotIn("memory", scoped)
 
+    def test_tool_failure_gets_a_bounded_recovery_attempt(self) -> None:
+        class RecoveryProvider:
+            def __init__(self) -> None:
+                self.requests: list[ModelRequest] = []
+
+            def complete(self, request: ModelRequest) -> ModelResponse:
+                self.requests.append(request)
+                if len(self.requests) == 1:
+                    return ModelResponse(tool_calls=[ToolCall("first", "test.recover", {})])
+                if len(self.requests) == 2:
+                    return ModelResponse(text="The first attempt did not work.")
+                if len(self.requests) == 3:
+                    return ModelResponse(tool_calls=[ToolCall("retry", "test.recover", {})])
+                return ModelResponse(text="The result was verified.")
+
+        attempts = 0
+
+        def recover(_args: dict[str, Any], _context: ToolContext) -> dict[str, bool]:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError("temporary read failure")
+            return {"verified": True}
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = make_settings(base / "data", (base,))
+            provider_settings = ProviderSettings("fake", "local", "http://127.0.0.1", "fake-model", "", 5)
+            provider = RecoveryProvider()
+            registry = ToolRegistry()
+            registry.add(Tool(
+                name="test.recover",
+                description="Read-only operation that can recover from a transient error",
+                parameters={"type": "object", "properties": {}, "additionalProperties": False},
+                sensitivity="public",
+                execute=recover,
+            ))
+            with StateStore(settings.database_path) as store:
+                runner = MissionRunner(settings, store, "test", provider_settings, lambda *_: False, registry, provider)
+                result = runner.start("Read and verify the requested value")
+                mission = store.load_mission(result.mission_id)
+                events = store.list_mission_events(result.mission_id, 50)
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.tool_calls, 2)
+        self.assertEqual(attempts, 2)
+        self.assertIn("Treat the error as a recoverable condition", provider.requests[1].messages[0]["content"])
+        self.assertTrue(any(event["kind"] == "mission_recovery_attempted" for event in events))
+        self.assertEqual(mission["status"], "completed")
+
+    def test_unrecovered_tool_failure_pauses_instead_of_completing(self) -> None:
+        class StoppingProvider:
+            def __init__(self) -> None:
+                self.requests: list[ModelRequest] = []
+
+            def complete(self, request: ModelRequest) -> ModelResponse:
+                self.requests.append(request)
+                if len(self.requests) == 1:
+                    return ModelResponse(tool_calls=[ToolCall("failed", "test.fail", {})])
+                return ModelResponse(text="I cannot continue.")
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = make_settings(base / "data", (base,))
+            provider_settings = ProviderSettings("fake", "local", "http://127.0.0.1", "fake-model", "", 5)
+            provider = StoppingProvider()
+            registry = ToolRegistry()
+
+            def fail(_args: dict[str, Any], _context: ToolContext) -> None:
+                raise OSError("offline")
+
+            registry.add(Tool(
+                name="test.fail",
+                description="A test tool that always fails",
+                parameters={"type": "object", "properties": {}, "additionalProperties": False},
+                sensitivity="public",
+                execute=fail,
+            ))
+            with StateStore(settings.database_path) as store:
+                runner = MissionRunner(settings, store, "test", provider_settings, lambda *_: False, registry, provider)
+                result = runner.start("Complete the requested operation")
+                mission = store.load_mission(result.mission_id)
+                events = store.list_mission_events(result.mission_id, 50)
+
+        self.assertEqual(result.status, "paused")
+        self.assertIn("couldn't verify completion", result.text)
+        self.assertEqual(mission["status"], "paused")
+        self.assertTrue(any(
+            event["kind"] == "mission_paused" and event["details"].get("reason") == "tool_recovery_exhausted"
+            for event in events
+        ))
+
     def test_scheduled_resume_delivers_its_instruction_once_with_mission_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
