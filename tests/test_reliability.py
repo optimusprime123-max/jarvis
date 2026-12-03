@@ -14,7 +14,7 @@ import unittest
 import zlib
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
@@ -2166,6 +2166,75 @@ class StorageAndFileTests(unittest.TestCase):
             self.assertEqual(result["events_returned"], 2)
             self.assertNotIn("messages", result)
             self.assertNotIn("private conversation body", output.getvalue())
+
+    def test_mission_watch_once_streams_status_and_sanitized_progress_without_conversation(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config = initialize_config(Path(temp) / "data")
+            settings = load_settings(config)
+            with StateStore(settings.database_path) as store:
+                mission_id = store.create_mission(
+                    "watch this private mission", "local", {"locality": "local"},
+                    [{"role": "user", "content": "private conversation body"}],
+                )
+                store.set_mission_plan(mission_id, 0, [
+                    {"id": "inspect", "title": "Inspect", "success_condition": "Trace is reviewed"},
+                ])
+                store.add_event(mission_id, "mission_started", {"provider": "local", "private": "do not print"})
+                store.add_event(mission_id, "tool_started", {
+                    "tool": "files.read", "call_id": "call-1", "arguments": "private arguments must not print",
+                })
+                all_events = store.list_mission_events(mission_id, 50)
+                self.assertEqual(
+                    [event["id"] for event in store.list_mission_events_after(mission_id, all_events[0]["id"], 50)],
+                    [event["id"] for event in all_events[1:]],
+                )
+                last_event_id = all_events[-1]["id"]
+
+            output = StringIO()
+            with redirect_stdout(output):
+                status = main([
+                    "--config", str(config), "missions", "watch", mission_id,
+                    "--once", "--from-event-id", str(last_event_id - 1),
+                ])
+            lines = [json.loads(line) for line in output.getvalue().splitlines() if line.strip()]
+
+            self.assertEqual(status, 0)
+            self.assertEqual(lines[0]["type"], "snapshot")
+            self.assertEqual(lines[0]["status"], "running")
+            self.assertEqual(lines[0]["plan"]["steps"][0]["status"], "pending")
+            self.assertEqual([line["id"] for line in lines[1:]], [last_event_id])
+            self.assertEqual(lines[1]["kind"], "tool_started")
+            self.assertNotIn("private conversation body", output.getvalue())
+            self.assertNotIn("private arguments must not print", output.getvalue())
+
+    def test_mission_watch_once_marks_terminal_state_and_validates_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config = initialize_config(Path(temp) / "data")
+            settings = load_settings(config)
+            with StateStore(settings.database_path) as store:
+                mission_id = store.create_mission("finished task", "local", {"locality": "local"}, [])
+                store.update_mission(mission_id, [], "completed")
+
+            output = StringIO()
+            with redirect_stdout(output):
+                status = main(["--config", str(config), "missions", "watch", mission_id, "--once"])
+            lines = [json.loads(line) for line in output.getvalue().splitlines() if line.strip()]
+            self.assertEqual(status, 0)
+            self.assertTrue(lines[0]["terminal"])
+            self.assertEqual(lines[0]["status"], "completed")
+
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                bad_interval_status = main([
+                    "--config", str(config), "missions", "watch", mission_id,
+                    "--once", "--interval-seconds", "0.1",
+                ])
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                bad_cursor_status = main([
+                    "--config", str(config), "missions", "watch", mission_id,
+                    "--once", "--from-event-id", "-1",
+                ])
+            self.assertNotEqual(bad_interval_status, 0)
+            self.assertNotEqual(bad_cursor_status, 0)
 
     def test_mission_evidence_command_shows_bounded_validated_tool_result(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

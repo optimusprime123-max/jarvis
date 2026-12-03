@@ -1227,6 +1227,32 @@ class StateStore:
         ]
         return events
 
+    def list_mission_events_after(
+        self,
+        mission_id: str,
+        after_event_id: int = 0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Return newly appended mission events in ascending ID order."""
+        if isinstance(after_event_id, bool) or not isinstance(after_event_id, int) or after_event_id < 0:
+            raise ValueError("after_event_id must be a non-negative integer.")
+        bounded_limit = max(1, min(int(limit), 500))
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, created_at, kind, details FROM mission_events "
+                "WHERE mission_id=? AND id>? ORDER BY id ASC LIMIT ?",
+                (mission_id, after_event_id, bounded_limit),
+            ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "created_at": row["created_at"],
+                "kind": row["kind"],
+                "details": json.loads(self._cipher.unprotect(row["details"]).decode("utf-8")),
+            }
+            for row in rows
+        ]
+
     def add_event(self, mission_id: str, kind: str, details: dict[str, Any]) -> int:
         with self._lock, self._db:
             return self._insert_event_unlocked(mission_id, kind, details, _utc_now())

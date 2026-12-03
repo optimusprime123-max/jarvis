@@ -3,9 +3,11 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import math
 import os
 import signal
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -88,6 +90,17 @@ def build_parser() -> argparse.ArgumentParser:
     mission_show.add_argument("mission_id")
     mission_show.add_argument("--events", type=int, default=100, help="Maximum recent events to show (1-500)")
     mission_show.set_defaults(handler=_mission_show)
+    mission_watch = mission_actions.add_parser(
+        "watch",
+        help="Stream bounded mission status and durable progress events without printing the conversation",
+    )
+    mission_watch.add_argument("mission_id")
+    mission_watch.add_argument("--interval-seconds", type=float, default=1.0, help="Poll interval (0.2-60 seconds)")
+    mission_watch.add_argument("--events", type=int, default=100, help="Maximum events per poll (1-500)")
+    mission_watch.add_argument("--from-event-id", type=int, default=0, help="Resume after this durable event ID")
+    mission_watch.add_argument("--once", action="store_true", help="Print one snapshot and exit, even if the mission is still running")
+    mission_watch.add_argument("--timeout-seconds", type=float, default=0, help="Stop after this many seconds (0 means until terminal or Ctrl+C)")
+    mission_watch.set_defaults(handler=_mission_watch)
     mission_evidence = mission_actions.add_parser("evidence", help="Show one validated, bounded tool-result receipt")
     mission_evidence.add_argument("mission_id")
     mission_evidence.add_argument("event_id", type=int)
@@ -586,6 +599,111 @@ def _mission_show(args: argparse.Namespace) -> int:
         "events_limit": max(1, min(int(args.events), 500)),
     }, ensure_ascii=False, indent=2))
     return 0
+
+
+_MISSION_TERMINAL_STATUSES = {"completed", "failed", "paused"}
+
+
+def _mission_watch(args: argparse.Namespace) -> int:
+    if (
+        not isinstance(args.interval_seconds, (int, float))
+        or isinstance(args.interval_seconds, bool)
+        or not math.isfinite(args.interval_seconds)
+        or not 0.2 <= args.interval_seconds <= 60
+    ):
+        raise ValueError("--interval-seconds must be between 0.2 and 60.")
+    if type(args.events) is not int or not 1 <= args.events <= 500:
+        raise ValueError("--events must be between 1 and 500.")
+    if type(args.from_event_id) is not int or args.from_event_id < 0:
+        raise ValueError("--from-event-id must be a non-negative integer.")
+    if (
+        not isinstance(args.timeout_seconds, (int, float))
+        or isinstance(args.timeout_seconds, bool)
+        or not math.isfinite(args.timeout_seconds)
+        or args.timeout_seconds < 0
+        or args.timeout_seconds > 86_400
+    ):
+        raise ValueError("--timeout-seconds must be between 0 and 86400.")
+
+    settings = _settings(args)
+    cursor = args.from_event_id
+    started = time.monotonic()
+    first_poll = True
+    try:
+        while True:
+            with StateStore(settings.database_path) as store:
+                mission = store.load_mission(args.mission_id)
+                if not mission:
+                    raise ValueError(f"Mission {args.mission_id!r} was not found.")
+                events = store.list_mission_events_after(args.mission_id, cursor, args.events)
+                snapshot = {
+                    "mission_id": mission["id"],
+                    "status": mission["status"],
+                    "provider": mission["provider"],
+                    "goal": mission["goal"][:500],
+                    "plan": _watch_plan_summary(mission["plan"]),
+                    "updated_at": _mission_updated_at(events),
+                    "terminal": mission["status"] in _MISSION_TERMINAL_STATUSES,
+                }
+            if first_poll or events:
+                print(json.dumps({"type": "snapshot", **snapshot}, ensure_ascii=False), flush=True)
+            for event in events:
+                cursor = max(cursor, int(event["id"]))
+                print(json.dumps({"type": "event", **_watch_event(event)}, ensure_ascii=False), flush=True)
+            first_poll = False
+            if snapshot["terminal"] or args.once:
+                return 0
+            if args.timeout_seconds and time.monotonic() - started >= args.timeout_seconds:
+                print(json.dumps({"type": "watch_stopped", "reason": "timeout", "last_event_id": cursor}, ensure_ascii=False), flush=True)
+                return 0
+            time.sleep(args.interval_seconds)
+    except KeyboardInterrupt:
+        print(json.dumps({"type": "watch_stopped", "reason": "user_interrupt", "last_event_id": cursor}, ensure_ascii=False), flush=True)
+        return 0
+
+
+def _mission_updated_at(events: list[dict[str, Any]]) -> str | None:
+    return str(events[-1]["created_at"]) if events else None
+
+
+def _watch_plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
+    steps = []
+    for step in plan.get("steps", [])[:32]:
+        if not isinstance(step, dict):
+            continue
+        steps.append({
+            "id": str(step.get("id", "")),
+            "title": str(step.get("title", ""))[:160],
+            "status": str(step.get("status", "pending")),
+            "note": str(step.get("note", ""))[:300],
+            "evidence_event_ids": [int(item) for item in step.get("evidence_event_ids", []) if isinstance(item, int)][:8],
+        })
+    return {"revision": int(plan.get("revision", 0)), "steps": steps}
+
+
+def _watch_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Expose operational event metadata without conversation text or tool arguments."""
+    details = event.get("details") if isinstance(event.get("details"), dict) else {}
+    kind = str(event.get("kind", ""))
+    allowed_keys = {
+        "provider", "locality", "web_access_approved", "memory_access_approved", "memory_shared_for_cloud",
+        "round", "tool_calls", "usage", "tool", "call_id", "sensitivity", "result_type", "error_type",
+        "reason", "omitted_turns", "omitted_images", "estimated_input_tokens", "input_budget_tokens",
+        "name", "status", "tools_used", "artifacts", "resuming", "workers", "step_id", "revision",
+        "evidence_event_ids", "decision", "effect_state", "previous_state",
+    }
+    safe_details: dict[str, Any] = {}
+    for key in allowed_keys:
+        value = details.get(key)
+        if value is None:
+            continue
+        if key == "usage" and isinstance(value, dict):
+            safe_details[key] = {str(k): int(v) for k, v in value.items() if isinstance(v, int) and not isinstance(v, bool)}
+        elif key in {"tools_used", "artifacts", "workers", "evidence_event_ids"} and isinstance(value, list):
+            safe_details[key] = [str(item)[:200] for item in value[:16]]
+        elif isinstance(value, (str, int, float, bool)):
+            safe_details[key] = str(value)[:500] if isinstance(value, str) else value
+    return {"id": int(event["id"]), "created_at": event["created_at"], "kind": kind, "details": safe_details}
 
 
 def _mission_evidence(args: argparse.Namespace) -> int:
