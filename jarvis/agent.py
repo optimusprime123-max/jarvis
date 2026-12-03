@@ -25,8 +25,13 @@ _TOOL_RECOVERY_PROMPT = (
     "an uncertain effect or work around a declined approval, missing grant, or policy boundary. If no safe route "
     "remains, leave the mission incomplete and state the specific blocker."
 )
+_EMPTY_RESPONSE_RECOVERY_PROMPT = (
+    "Your previous turn returned no answer and no tool call. Continue the mission: make progress with an available tool, "
+    "verify the requested outcome, or state a concrete blocker. Never treat an empty response as completion."
+)
 MAX_TOOL_FAILURE_RECOVERY_ROUNDS = 8
 MAX_TOOL_FAILURE_NO_ACTION_TURNS = 3
+MAX_EMPTY_RESPONSE_RECOVERY_TURNS = 2
 
 
 _BASE_SYSTEM_PROMPT = (
@@ -310,6 +315,7 @@ class MissionRunner:
         base_system_prompt = str(messages[0].get("content", "")) if messages else ""
         pending_tool_failure = _pending_tool_failure(messages)
         recovery_attempts = 0
+        empty_response_attempts = 0
         hard_round_limit = self.settings.max_tool_rounds + MAX_TOOL_FAILURE_RECOVERY_ROUNDS
         round_budget = hard_round_limit if pending_tool_failure else self.settings.max_tool_rounds
         round_index = 0
@@ -356,6 +362,31 @@ class MissionRunner:
                 })
                 if not response.tool_calls:
                     messages.append({"role": "assistant", "content": response.text})
+                    if not response.text.strip():
+                        empty_response_attempts += 1
+                        if (
+                            empty_response_attempts <= MAX_EMPTY_RESPONSE_RECOVERY_TURNS
+                            and round_index + 1 < hard_round_limit
+                        ):
+                            messages[0]["content"] = base_system_prompt + " " + _EMPTY_RESPONSE_RECOVERY_PROMPT
+                            round_budget = min(hard_round_limit, max(round_budget, round_index + 3))
+                            self.store.add_event(mission_id, "mission_recovery_attempted", {
+                                "reason": "empty_model_response",
+                                "attempt": empty_response_attempts,
+                            })
+                            self.store.update_mission(mission_id, messages, "running")
+                            round_index += 1
+                            continue
+                        text = "The model returned no answer after recovery attempts, so I paused the mission without claiming completion. Resume to continue."
+                        self.store.update_mission(mission_id, messages, "paused")
+                        self.store.add_event(mission_id, "mission_paused", {
+                            "reason": "empty_model_response",
+                            "attempts": empty_response_attempts,
+                        })
+                        return MissionResult(
+                            mission_id, text, "paused", rounds, tool_count, time.perf_counter() - started
+                        )
+                    empty_response_attempts = 0
                     if pending_tool_failure:
                         if recovery_attempts < MAX_TOOL_FAILURE_NO_ACTION_TURNS and round_index + 1 < hard_round_limit:
                             recovery_attempts += 1

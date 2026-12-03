@@ -4348,6 +4348,47 @@ class MissionRecoveryAndResourceTests(unittest.TestCase):
         self.assertEqual(result.tool_calls, 2)
         self.assertGreaterEqual(sum(event["kind"] == "mission_recovery_attempted" for event in events), 2)
 
+    def test_empty_model_response_gets_a_continuation_attempt(self) -> None:
+        provider = QueueProvider(ModelResponse(text=""), ModelResponse(text="The requested operation is complete."))
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = make_settings(base / "data", (base,))
+            provider_settings = ProviderSettings("fake", "local", "http://127.0.0.1", "fake-model", "", 5)
+            with StateStore(settings.database_path) as store:
+                runner = MissionRunner(settings, store, "test", provider_settings, lambda *_: False, ToolRegistry(), provider)
+                result = runner.start("Complete the requested operation")
+                events = store.list_mission_events(result.mission_id, 50)
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.model_rounds, 2)
+        self.assertTrue(any(
+            event["kind"] == "mission_recovery_attempted"
+            and event["details"].get("reason") == "empty_model_response"
+            for event in events
+        ))
+        self.assertIn("Never treat an empty response as completion", provider.requests[1].messages[0]["content"])
+
+    def test_repeated_empty_model_responses_pause_as_incomplete(self) -> None:
+        provider = QueueProvider(ModelResponse(text=""), ModelResponse(text=""), ModelResponse(text=""))
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = make_settings(base / "data", (base,))
+            provider_settings = ProviderSettings("fake", "local", "http://127.0.0.1", "fake-model", "", 5)
+            with StateStore(settings.database_path) as store:
+                runner = MissionRunner(settings, store, "test", provider_settings, lambda *_: False, ToolRegistry(), provider)
+                result = runner.start("Complete the requested operation")
+                mission = store.load_mission(result.mission_id)
+                events = store.list_mission_events(result.mission_id, 50)
+
+        self.assertEqual(result.status, "paused")
+        self.assertEqual(result.model_rounds, 3)
+        self.assertEqual(mission["status"], "paused")
+        self.assertIn("without claiming completion", result.text)
+        self.assertTrue(any(
+            event["kind"] == "mission_paused" and event["details"].get("reason") == "empty_model_response"
+            for event in events
+        ))
+
     def test_unrecovered_tool_failure_pauses_instead_of_completing(self) -> None:
         class StoppingProvider:
             def __init__(self) -> None:
