@@ -30,8 +30,20 @@ _EMPTY_RESPONSE_RECOVERY_PROMPT = (
     "verify the requested outcome, or state a concrete blocker. Never treat an empty response as completion."
 )
 MAX_TOOL_FAILURE_RECOVERY_ROUNDS = 8
-MAX_TOOL_FAILURE_NO_ACTION_TURNS = 3
+MAX_TOOL_FAILURE_NO_ACTION_TURNS = MAX_TOOL_FAILURE_RECOVERY_ROUNDS
 MAX_EMPTY_RESPONSE_RECOVERY_TURNS = 2
+
+
+def _tool_recovery_prompt(no_action_attempt: int = 0) -> str:
+    if no_action_attempt <= 0:
+        return _TOOL_RECOVERY_PROMPT
+    return (
+        _TOOL_RECOVERY_PROMPT
+        + f" Recovery turn {no_action_attempt} of {MAX_TOOL_FAILURE_NO_ACTION_TURNS}: your last response took no action. "
+        "Continue with a safe diagnostic, corrected input, or a different granted route if one exists; do not send another "
+        "narrative-only refusal while useful work remains. If every remaining route needs a missing grant or user approval, "
+        "or would risk repeating an uncertain effect, stop and name that exact blocker."
+    )
 
 
 _BASE_SYSTEM_PROMPT = (
@@ -326,7 +338,7 @@ class MissionRunner:
         round_budget = hard_round_limit if pending_tool_failure else self.settings.max_tool_rounds
         round_index = 0
         if pending_tool_failure:
-            messages[0]["content"] = base_system_prompt + " " + _TOOL_RECOVERY_PROMPT
+            messages[0]["content"] = base_system_prompt + " " + _tool_recovery_prompt()
         context = ToolContext(
             self.settings,
             self.store,
@@ -368,6 +380,39 @@ class MissionRunner:
                 })
                 if not response.tool_calls:
                     messages.append({"role": "assistant", "content": response.text})
+                    if pending_tool_failure:
+                        empty_response_attempts = empty_response_attempts + 1 if not response.text.strip() else 0
+                        recovery_attempts += 1
+                        self.store.add_event(mission_id, "mission_recovery_attempted", {
+                            "tool": pending_tool_failure,
+                            "attempt": recovery_attempts,
+                            "reason": "tool_failure_no_action",
+                            "empty_response": not bool(response.text.strip()),
+                        })
+                        if (
+                            recovery_attempts < MAX_TOOL_FAILURE_NO_ACTION_TURNS
+                            and round_index + 1 < hard_round_limit
+                        ):
+                            round_budget = min(hard_round_limit, max(round_budget, round_index + 3))
+                            next_recovery_turn = recovery_attempts
+                            messages[0]["content"] = base_system_prompt + " " + _tool_recovery_prompt(next_recovery_turn)
+                            self.store.update_mission(mission_id, messages, "running")
+                            round_index += 1
+                            continue
+                        text = (
+                            f"I tried {recovery_attempts} safe recovery turns after {pending_tool_failure} failed, "
+                            "but still could not verify the outcome. The mission is paused with the recorded state and error. "
+                            "Resume to continue or inspect the blocker."
+                        )
+                        self.store.update_mission(mission_id, messages, "paused")
+                        self.store.add_event(mission_id, "mission_paused", {
+                            "reason": "tool_recovery_exhausted",
+                            "tool": pending_tool_failure,
+                            "attempts": recovery_attempts,
+                        })
+                        return MissionResult(
+                            mission_id, text, "paused", rounds, tool_count, time.perf_counter() - started
+                        )
                     if not response.text.strip():
                         empty_response_attempts += 1
                         if (
@@ -393,29 +438,6 @@ class MissionRunner:
                             mission_id, text, "paused", rounds, tool_count, time.perf_counter() - started
                         )
                     empty_response_attempts = 0
-                    if pending_tool_failure:
-                        if recovery_attempts < MAX_TOOL_FAILURE_NO_ACTION_TURNS and round_index + 1 < hard_round_limit:
-                            recovery_attempts += 1
-                            round_budget = min(hard_round_limit, max(round_budget, round_index + 3))
-                            self.store.add_event(mission_id, "mission_recovery_attempted", {
-                                "tool": pending_tool_failure,
-                                "attempt": recovery_attempts,
-                            })
-                            self.store.update_mission(mission_id, messages, "running")
-                            round_index += 1
-                            continue
-                        text = (
-                            f"I couldn't verify completion after {pending_tool_failure} failed, "
-                            "so I paused the mission. Resume to continue or inspect the recorded error."
-                        )
-                        self.store.update_mission(mission_id, messages, "paused")
-                        self.store.add_event(mission_id, "mission_paused", {
-                            "reason": "tool_recovery_exhausted",
-                            "tool": pending_tool_failure,
-                        })
-                        return MissionResult(
-                            mission_id, text, "paused", rounds, tool_count, time.perf_counter() - started
-                        )
                     self.store.update_mission(mission_id, messages, "completed")
                     return MissionResult(mission_id, response.text, "completed", rounds, tool_count, time.perf_counter() - started)
 
@@ -474,7 +496,8 @@ class MissionRunner:
                     failure_kind = _tool_failure_kind(visible_result)
                     if failure_kind:
                         pending_tool_failure = call.name
-                        messages[0]["content"] = base_system_prompt + " " + _TOOL_RECOVERY_PROMPT
+                        recovery_attempts = 0
+                        messages[0]["content"] = base_system_prompt + " " + _tool_recovery_prompt()
                         if completion_event_id is not None:
                             self.store.add_event(mission_id, "tool_failure_detected", {
                                 "tool": call.name,

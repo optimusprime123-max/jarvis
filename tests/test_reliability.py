@@ -22,7 +22,13 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, call, patch
 
-from jarvis.agent import MissionRunner, MissionResult, _tool_failure_kind, build_system_prompt
+from jarvis.agent import (
+    MAX_TOOL_FAILURE_NO_ACTION_TURNS,
+    MissionRunner,
+    MissionResult,
+    _tool_failure_kind,
+    build_system_prompt,
+)
 import jarvis.cli as cli_module
 from jarvis.cli import _approval_prompt, main
 from jarvis.config import (
@@ -4403,9 +4409,11 @@ class MissionRecoveryAndResourceTests(unittest.TestCase):
                 turn = len(self.requests)
                 if turn == 1:
                     return ModelResponse(tool_calls=[ToolCall("first", "test.recover", {})])
-                if turn in {2, 3}:
+                if turn == 2:
+                    return ModelResponse(text="")
+                if turn in {3, 4, 5, 6}:
                     return ModelResponse(text="That attempt failed; I am still looking for a safe way through.")
-                if turn == 4:
+                if turn == 7:
                     return ModelResponse(tool_calls=[ToolCall("retry", "test.recover", {})])
                 return ModelResponse(text="The requested value was read and verified.")
 
@@ -4437,9 +4445,13 @@ class MissionRecoveryAndResourceTests(unittest.TestCase):
                 events = store.list_mission_events(result.mission_id, 50)
 
         self.assertEqual(result.status, "completed")
+        self.assertEqual(result.model_rounds, 8)
         self.assertEqual(attempts, 2)
         self.assertEqual(result.tool_calls, 2)
-        self.assertGreaterEqual(sum(event["kind"] == "mission_recovery_attempted" for event in events), 2)
+        recovery_events = [event for event in events if event["kind"] == "mission_recovery_attempted"]
+        self.assertEqual(len(recovery_events), 5)
+        self.assertTrue(any(event["details"].get("empty_response") is True for event in recovery_events))
+        self.assertIn("Recovery turn 5 of 8", provider.requests[6].messages[0]["content"])
 
     def test_empty_model_response_gets_a_continuation_attempt(self) -> None:
         provider = QueueProvider(ModelResponse(text=""), ModelResponse(text="The requested operation is complete."))
@@ -4578,12 +4590,14 @@ class MissionRecoveryAndResourceTests(unittest.TestCase):
                 events = store.list_mission_events(result.mission_id, 50)
 
         self.assertEqual(result.status, "paused")
-        self.assertIn("couldn't verify completion", result.text)
+        self.assertIn("could not verify the outcome", result.text)
+        self.assertEqual(len(provider.requests), MAX_TOOL_FAILURE_NO_ACTION_TURNS + 1)
         self.assertEqual(mission["status"], "paused")
-        self.assertTrue(any(
-            event["kind"] == "mission_paused" and event["details"].get("reason") == "tool_recovery_exhausted"
-            for event in events
-        ))
+        pause = next(
+            event for event in events
+            if event["kind"] == "mission_paused" and event["details"].get("reason") == "tool_recovery_exhausted"
+        )
+        self.assertEqual(pause["details"]["attempts"], MAX_TOOL_FAILURE_NO_ACTION_TURNS)
 
     def test_structured_tool_failures_trigger_recovery_without_success_evidence(self) -> None:
         class RecoveryProvider:
