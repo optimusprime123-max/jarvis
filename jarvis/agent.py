@@ -19,12 +19,14 @@ from jarvis.tools.registry import Tool, ToolContext, ToolRegistry, tool_message
 
 _TOOL_RECOVERY_PROMPT = (
     "A tool failed. Treat the error as a recoverable condition: diagnose it, preserve verified progress, "
-    "and continue with a corrected input or another safe available route. Before repeating a state-changing "
+    "and keep working toward the requested outcome. Try a corrected input or a meaningfully different safe "
+    "available route; do not stop after merely describing the error when useful work remains. Before repeating a state-changing "
     "action, inspect the actual state because the first attempt may have partially taken effect. Never repeat "
     "an uncertain effect or work around a declined approval, missing grant, or policy boundary. If no safe route "
     "remains, leave the mission incomplete and state the specific blocker."
 )
-MAX_TOOL_FAILURE_RECOVERY_ROUNDS = 3
+MAX_TOOL_FAILURE_RECOVERY_ROUNDS = 8
+MAX_TOOL_FAILURE_NO_ACTION_TURNS = 3
 
 
 _BASE_SYSTEM_PROMPT = (
@@ -355,7 +357,7 @@ class MissionRunner:
                 if not response.tool_calls:
                     messages.append({"role": "assistant", "content": response.text})
                     if pending_tool_failure:
-                        if recovery_attempts < 1 and round_index + 1 < hard_round_limit:
+                        if recovery_attempts < MAX_TOOL_FAILURE_NO_ACTION_TURNS and round_index + 1 < hard_round_limit:
                             recovery_attempts += 1
                             round_budget = min(hard_round_limit, max(round_budget, round_index + 3))
                             self.store.add_event(mission_id, "mission_recovery_attempted", {

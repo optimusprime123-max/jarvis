@@ -4300,6 +4300,54 @@ class MissionRecoveryAndResourceTests(unittest.TestCase):
         self.assertTrue(any(event["kind"] == "mission_recovery_attempted" for event in events))
         self.assertEqual(mission["status"], "completed")
 
+    def test_tool_failure_survives_multiple_unproductive_model_turns(self) -> None:
+        class RecoveryProvider:
+            def __init__(self) -> None:
+                self.requests: list[ModelRequest] = []
+
+            def complete(self, request: ModelRequest) -> ModelResponse:
+                self.requests.append(request)
+                turn = len(self.requests)
+                if turn == 1:
+                    return ModelResponse(tool_calls=[ToolCall("first", "test.recover", {})])
+                if turn in {2, 3}:
+                    return ModelResponse(text="That attempt failed; I am still looking for a safe way through.")
+                if turn == 4:
+                    return ModelResponse(tool_calls=[ToolCall("retry", "test.recover", {})])
+                return ModelResponse(text="The requested value was read and verified.")
+
+        attempts = 0
+
+        def recover(_args: dict[str, Any], _context: ToolContext) -> dict[str, bool]:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError("transient read failure")
+            return {"verified": True}
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            settings = make_settings(base / "data", (base,))
+            provider_settings = ProviderSettings("fake", "local", "http://127.0.0.1", "fake-model", "", 5)
+            provider = RecoveryProvider()
+            registry = ToolRegistry()
+            registry.add(Tool(
+                name="test.recover",
+                description="Read-only operation that can recover from a transient error",
+                parameters={"type": "object", "properties": {}, "additionalProperties": False},
+                sensitivity="public",
+                execute=recover,
+            ))
+            with StateStore(settings.database_path) as store:
+                runner = MissionRunner(settings, store, "test", provider_settings, lambda *_: False, registry, provider)
+                result = runner.start("Read and verify the requested value")
+                events = store.list_mission_events(result.mission_id, 50)
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(attempts, 2)
+        self.assertEqual(result.tool_calls, 2)
+        self.assertGreaterEqual(sum(event["kind"] == "mission_recovery_attempted" for event in events), 2)
+
     def test_unrecovered_tool_failure_pauses_instead_of_completing(self) -> None:
         class StoppingProvider:
             def __init__(self) -> None:
